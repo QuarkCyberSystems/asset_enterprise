@@ -136,6 +136,7 @@ def _raise_adjustment(company, line, posting_date, reference):
 
 	ctx = line.context
 	asset = line.object_name
+	_depreciate_to(asset, getdate(posting_date), _("remeasurement"))
 	current = flt(get_asset_value_after_depreciation(asset))
 	ava = frappe.get_doc({
 		"doctype": "Asset Value Adjustment",
@@ -162,6 +163,28 @@ def _raise_adjustment(company, line, posting_date, reference):
 	_take(ava, line)
 	ava.submit()
 	return ava
+
+
+def _depreciate_to(asset_name, on, what):
+	"""Lease v1.3 §8.6 (E9, E13) and LDR-27: a lease remeasures on its
+	effective date, so the right-of-use asset is depreciated to that date
+	first - the carrying amount, the reset accumulated depreciation and the
+	new daily rate are those of the date, not of the last posted month end -
+	and its schedule is rebuilt to its life afterwards. Nothing to do when the
+	depreciation already reaches the date. Owned assets keep VR-043."""
+	from erpnext.assets.doctype.asset.depreciation import depreciate_asset
+
+	from asset_enterprise.depreciation import last_posted_schedule_date, schedule_horizon_from_life, supersede_and_regenerate
+
+	doc = frappe.get_doc("Asset", asset_name)
+	if not doc.calculate_depreciation:
+		return
+	last = last_posted_schedule_date(asset_name)
+	if last and getdate(last) >= on:
+		return
+	depreciate_asset(doc, on, _("Depreciated to the {0} on {1}").format(what, on))
+	supersede_and_regenerate(asset_name, as_of_date=on, end_of_life_override=schedule_horizon_from_life(asset_name),
+		reason=_("Right-of-use {0} on {1}").format(what, on), missing_ok=True)
 
 
 def _life_delta(horizon, new_end):
