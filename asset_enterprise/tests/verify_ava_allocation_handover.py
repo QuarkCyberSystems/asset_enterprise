@@ -171,7 +171,7 @@ def _run():
 		check("h4 the source saw the take", stub.taken and stub.taken[-1][0] == doc.name
 			and sorted(stub.taken[-1][1]) == [("ASSET|ENG", 10_000.0), ("ASSET|MAINT", 5_000.0)], str(stub.taken))
 		check("h4 the document names its source", doc.handover_source == stub.app, doc.handover_source)
-		legs = frappe.get_all("GL Entry", filters={"voucher_no": doc.journal_entry, "is_cancelled": 0},
+		legs = frappe.get_all("GL Entry", filters={"voucher_no": doc.journal_entry or doc.name, "is_cancelled": 0},
 			fields=["account", "debit", "credit", "cost_center"])
 		credit = [l for l in legs if l.account == account]
 		check("h4 Dr Fixed Asset / Cr the allocation account on its cost centre",
@@ -224,7 +224,7 @@ def _dimensions_and_reduction(company, account, cc, stub):
 	doc.insert(ignore_permissions=True)
 	check("h8 the header dimensions are cleared", not any(doc.get(f) for f in dims), str({f: doc.get(f) for f in dims}))
 	doc.submit()
-	leg = frappe.get_all("GL Entry", filters={"voucher_no": doc.journal_entry, "account": account, "is_cancelled": 0},
+	leg = frappe.get_all("GL Entry", filters={"voucher_no": doc.journal_entry or doc.name, "account": account, "is_cancelled": 0},
 		fields=["cost_center", *[f for f in dims if frappe.get_meta("GL Entry").has_field(f)]])
 	check("h8 the allocation-account leg stays on the technical centre with no project",
 		leg and leg[0].cost_center == cc and not any(leg[0].get(f) for f in dims if f in leg[0]), str(leg))
@@ -238,7 +238,7 @@ def _dimensions_and_reduction(company, account, cc, stub):
 	before = flt(get_asset_value_after_depreciation(asset.name))
 	neg = _ava(asset, [{"key": "ASSET|D9", "amount": -500.0}])
 	neg.submit()
-	legs = frappe.get_all("GL Entry", filters={"voucher_no": neg.journal_entry, "is_cancelled": 0}, fields=["account", "debit", "credit"])
+	legs = frappe.get_all("GL Entry", filters={"voucher_no": neg.journal_entry or neg.name, "is_cancelled": 0}, fields=["account", "debit", "credit"])
 	check("h9 a negative position reduces the asset: Dr the allocation account",
 		any(l.account == account and flt(l.debit) == 500.0 for l in legs), str(legs))
 	check("h9 ... by 500", flt(get_asset_value_after_depreciation(asset.name)) == before - 500.0,

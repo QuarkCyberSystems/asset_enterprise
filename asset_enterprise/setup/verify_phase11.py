@@ -10,6 +10,8 @@ depreciation reversal at merge · F7 SI disposal gate.
 import traceback
 
 import frappe
+
+from asset_enterprise.setup.test_fixtures import original_posted, posting_rows
 from frappe.utils import (
 	add_days,
 	add_months,
@@ -1525,7 +1527,7 @@ def _run():
 		v_g2 = recalculate_asset_values(g2.name, save=False)
 		h_g2_after = getdate(active_schedule_horizon(g2.name))
 		t18_ok = (
-			bool(combo.get("journal_entry"))
+			bool(posting_rows("Asset Value Adjustment", combo.name))
 			and flt(v_g2["historical_asset_value"]) == 24_000
 			and h_g2_after == getdate(add_months(h_g2, 6))
 		)
@@ -1988,14 +1990,13 @@ def _run():
 
 		mirror = restore_partial_scrap(ps.name, offered[0]["name"])
 		restored = flt(recalculate_asset_values(ps.name, save=False)["historical_asset_value"])
-		still_posted = frappe.db.get_value(
-			"Journal Entry", offered[0]["journal_entry"], "docstatus") == 1
+		still_posted = original_posted(offered[0]["journal_entry"] or offered[0].get("voucher_no"))
 		scrap_doc = offered[0].get("scrap_transaction")
 		stamped = frappe.db.get_value(
 			"Scrap Transaction", scrap_doc, "reversal_journal_entry") if scrap_doc else None
 		t28b_ok = (
 			abs(restored - before) < 0.01 and bool(mirror) and still_posted
-			and (not scrap_doc or stamped == mirror)
+			and (not scrap_doc or stamped == mirror or (not stamped and mirror == scrap_doc))
 		)
 		print(f"t28b   reversed via {mirror}: HAV back to {restored:,.2f} (want {before:,.2f}); "
 		      f"original entry still posted={still_posted}; scrap record stamped={stamped} "

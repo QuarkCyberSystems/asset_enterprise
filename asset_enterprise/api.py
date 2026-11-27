@@ -329,7 +329,7 @@ def reversible_partial_scraps(asset):
 	frappe.has_permission("Asset", "read", asset, throw=True)
 	rows = frappe.db.sql(
 		"""
-		select ft.name, ft.posting_date, ft.amount, ft.journal_entry, ft.transaction_type
+		select ft.name, ft.posting_date, ft.amount, ft.journal_entry, ft.transaction_type, ft.voucher_type, ft.voucher_no
 		from `tabFinancial Treatment` ft
 		where ft.asset = %s and ft.transaction_category = 'Disposal'
 		  and ft.status = 'Posted' and ft.transaction_type like 'Partial Disposal%%'
@@ -347,7 +347,8 @@ def reversible_partial_scraps(asset):
 		r.in_window = bool(
 			get_first_day(today) <= getdate(r.posting_date) <= get_last_day(today)
 		)
-		r.scrap_transaction = frappe.db.get_value(
+		# an event-posted scrap is its own voucher (R5-3); one posted as a journal is found by it
+		r.scrap_transaction = r.voucher_no if r.voucher_type == "Scrap Transaction" else frappe.db.get_value(
 			"Scrap Transaction", {"journal_entry": r.journal_entry, "docstatus": 1}, "name"
 		)
 	return rows

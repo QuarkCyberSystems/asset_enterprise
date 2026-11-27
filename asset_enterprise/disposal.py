@@ -82,6 +82,10 @@ def scrap_asset(asset_name, scrap_date=None, scrapping_type=None, cost_center=No
 
 		return core_scrap(asset_name, scrap_date=scrap_date)
 
+	if not frappe.flags.get("in_scrap_transaction"):
+		# R5-3: a scrap posts under its Scrap Transaction, so the record comes first
+		return _through_scrap_transaction(asset_name, "Full Scrap", scrapping_type, scrap_date, cost_center=cost_center)
+
 	from asset_enterprise import tcc
 	from asset_enterprise.asset_values import recalculate_asset_values
 	from erpnext.assets.doctype.asset.depreciation import (
@@ -110,9 +114,11 @@ def scrap_asset(asset_name, scrap_date=None, scrapping_type=None, cost_center=No
 	je = _post_disposal_je(
 		asset, scrap_date, scrapping_type, accum, nbv, hav, cost_center=cost_center
 	)
+	scrap = frappe.flags.get("ae_scrap_transaction")
 
 	asset.db_set("disposal_date", scrap_date)
-	asset.db_set("journal_entry_for_scrap", je)
+	if je:  # an event-posted scrap leaves core's field empty: the Scrap Transaction is the voucher (R5-3)
+		asset.db_set("journal_entry_for_scrap", je)
 	asset.db_set("status", "Scrapped")
 
 	tcc.apply(
@@ -125,12 +131,14 @@ def scrap_asset(asset_name, scrap_date=None, scrapping_type=None, cost_center=No
 		hav_delta=-hav,
 		accum_delta=-accum,
 		journal_entry=je,
+		voucher_type=None if je else "Scrap Transaction",
+		voucher_no=None if je else scrap,
 	)
-	_freeze_schedule(asset.name, scrap_date, _("Asset scrapped via {0}").format(je))
+	_freeze_schedule(asset.name, scrap_date, _("Asset scrapped via {0}").format(je or scrap))
 	_record_scrap_transaction(
 		asset.name, "Full Scrap", scrapping_type, scrap_date, je, cost_center=cost_center
 	)
-	return je
+	return je or scrap
 
 
 @frappe.whitelist()
@@ -154,6 +162,10 @@ def partial_scrap_asset(
 
 	if not enterprise_enabled():
 		frappe.throw(_("Partial scrap requires Enterprise Assets to be enabled."))
+	if not frappe.flags.get("in_scrap_transaction"):
+		# R5-3: a scrap posts under its Scrap Transaction, so the record comes first
+		return _through_scrap_transaction(asset_name, "Partial Scrap", scrapping_type, scrap_date, scrap_value=scrap_value,
+			percentage=percentage, composite_component=composite_component, cost_center=cost_center)
 
 	asset = frappe.get_doc("Asset", asset_name)
 	if asset.get("is_group_node"):
@@ -233,6 +245,7 @@ def partial_scrap_asset(
 		asset, scrap_date, scrapping_type, accumulated_reverse, loss, scrap_value,
 		cost_center=cost_center,
 	)
+	scrap = frappe.flags.get("ae_scrap_transaction")
 
 	tcc.apply(
 		source_doc=("Asset", asset.name),
@@ -244,6 +257,8 @@ def partial_scrap_asset(
 		hav_delta=-scrap_value,
 		accum_delta=-accumulated_reverse,
 		journal_entry=je,
+		voucher_type=None if je else "Scrap Transaction",
+		voucher_no=None if je else scrap,
 	)
 
 	# Prospective schedule over the reduced base; asset remains active.
@@ -265,7 +280,7 @@ def partial_scrap_asset(
 			asset.name,
 			as_of_date=getdate(last_posted) if last_posted else None,
 			rate_change_date=getdate(scrap_date) if last_posted else None,
-			reason=_("Partial scrap via {0}").format(je),
+			reason=_("Partial scrap via {0}").format(je or scrap),
 			missing_ok=True,
 		)
 	except frappe.ValidationError:
@@ -285,7 +300,30 @@ def partial_scrap_asset(
 			"Composite Merge Log Entry", component_row.name, "status", "Scrapped",
 			update_modified=False,
 		)
-	return je
+	return je or scrap
+
+
+def _through_scrap_transaction(asset_name, scrap_type, scrapping_type, scrap_date, scrap_value=None, percentage=None,
+		composite_component=None, cost_center=None):
+	"""A scrap asked for outside a Scrap Transaction (the asset form, the
+	API): the Scrap Transaction is made and submitted, and posts. Returns it."""
+	doc = frappe.get_doc({
+		"doctype": "Scrap Transaction",
+		"asset": asset_name,
+		"company": frappe.db.get_value("Asset", asset_name, "company"),
+		"transaction_date": getdate(scrap_date or today()),
+		"scrap_type": scrap_type,
+		"scrapping_type": scrapping_type or frappe.db.get_value("Scrapping Type", {}, "name"),
+		"mode": "By Value" if scrap_value else "By Percentage",
+		"scrap_value": flt(scrap_value) if scrap_value else None,
+		"percentage": flt(percentage) if percentage else None,
+		"composite_component": composite_component,
+		"cost_center": cost_center,
+	})
+	doc.flags.ignore_permissions = True
+	doc.insert()
+	doc.submit()
+	return doc.name
 
 
 def _record_scrap_transaction(
@@ -355,6 +393,17 @@ def _post_disposal_je(
 		or get_disposal_cost_center(asset.company, scrapping_type)
 		or asset.get("cost_center")
 	)
+
+	scrap = frappe.flags.get("ae_scrap_transaction")
+	if scrap:
+		from asset_enterprise import ae_events
+
+		if ae_events.enabled():
+			# R5-3: the disposal posts as an event under its Scrap Transaction
+			ae_events.post_disposal(scrap, asset, posting_date, aca.accumulated_depreciation_account, accum_debit, loss_account,
+				loss_debit, aca.fixed_asset_account, fa_credit, cost_center=cost_center, loss_dims=rou_dims,
+				remark=_("Disposal ({0}) of Asset {1}").format(scrapping_type or "Scrap", asset.name))
+			return None
 
 	accounts = []
 	if flt(accum_debit):

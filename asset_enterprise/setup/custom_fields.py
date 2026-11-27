@@ -686,16 +686,7 @@ CUSTOM_FIELDS = {
 			"insert_after": "reset_accumulated_depreciation",
 			"depends_on": "eval:doc.reset_accumulated_depreciation",
 		},
-		{
-			"fieldname": "reset_journal_entry",
-			"fieldtype": "Link",
-			"label": "Reset Entry",
-			"options": "Journal Entry",
-			"read_only": 1,
-			"no_copy": 1,
-			"insert_after": "accumulated_depreciation_reset",
-			"depends_on": "eval:doc.reset_journal_entry",
-		},
+
 		# D-081 (15/10): a reduction raised for another module's document
 		# (Project Accounting's Negative Settlement line) — the document it
 		# was raised for, so undo_asset_value_reduction finds it

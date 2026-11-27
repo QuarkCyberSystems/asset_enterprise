@@ -653,6 +653,19 @@ class EnterpriseAsset(Asset):
 				}
 			)
 
+		from asset_enterprise import ae_events
+
+		if rou_clearing and ae_events.enabled():
+			# lease spec §11.3: a right-of-use asset's acquisition posts as an
+			# event under the Asset, on the commencement date; not an opening balance
+			posting_date = self.get("purchase_date") or self.get("available_for_use_date")
+			ae_events.post_acquisition(self, gross, opening_accum, aca.fixed_asset_account, aca.accumulated_depreciation_account,
+				rou_clearing, posting_date, offset_dims=rou_dims,
+				remark=_("Right-of-use recognition of {0} from {1}").format(self.name, self.get("raised_by_document")))
+			tcc.apply(source_doc=("Asset", self.name), category="Addition", transaction_type="Existing-Asset Opening",
+				asset=self.name, posting_date=posting_date, amount=gross, voucher_type="Asset", voucher_no=self.name)
+			return
+
 		je = frappe.get_doc(
 			{
 				"doctype": "Journal Entry",
@@ -709,7 +722,7 @@ class EnterpriseAsset(Asset):
 			self.ignore_linked_doctypes = tuple(
 				set(tuple(self.get("ignore_linked_doctypes") or ()))
 				| {"GL Entry", "Journal Entry", "Financial Treatment", "Asset Activity",
-				   "Scrap Transaction", "Asset Depreciation Schedule"}
+				   "Scrap Transaction", "Asset Depreciation Schedule", "Accounting Event"}
 			)
 			# VR-005 (Phase 11b): clear the PR row flag once no live
 			# assets remain against it.
@@ -735,10 +748,22 @@ class EnterpriseAsset(Asset):
 			["name", "journal_entry"],
 			as_dict=True,
 		)
-		if not ft or not ft.journal_entry:
+		if not ft:
 			return
-
 		from asset_enterprise import tcc
+
+		if not ft.journal_entry:
+			# an acquisition posted as an event under the Asset: its engine reversal, under the Asset
+			from asset_enterprise import ae_events
+
+			self.ignore_linked_doctypes = tuple(
+				set(tuple(self.get("ignore_linked_doctypes") or ()))
+				| {"GL Entry", "Journal Entry", "Financial Treatment", "Asset Activity", "Accounting Event"}
+			)
+			if ae_events.reverse("Asset", self.name, "Asset", self.name, frappe.utils.nowdate(),
+					narration=f"Reversal of the acquisition of {self.name} (asset reversal)"):
+				tcc.reverse(ft.name, ("Asset", self.name), voucher_type="Asset", voucher_no=self.name)
+			return
 		from asset_enterprise.restore import _mirror_je
 
 		self.ignore_linked_doctypes = tuple(

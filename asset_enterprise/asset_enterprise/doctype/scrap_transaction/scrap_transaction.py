@@ -114,6 +114,7 @@ class ScrapTransaction(Document):
 		from asset_enterprise import disposal
 
 		frappe.flags.in_scrap_transaction = True
+		frappe.flags.ae_scrap_transaction = self.name  # R5-3: the disposal posts under this document
 		try:
 			if self.scrap_type == "Full Scrap":
 				je = disposal.scrap_asset(
@@ -134,7 +135,9 @@ class ScrapTransaction(Document):
 				)
 		finally:
 			frappe.flags.in_scrap_transaction = False
-		self.db_set("journal_entry", je, update_modified=False)
+			frappe.flags.ae_scrap_transaction = None
+		if je and je != self.name:  # a scrap posted as a journal (events off) keeps its link
+			self.db_set("journal_entry", je, update_modified=False)
 
 		if self.get("composite_component"):
 			self.add_comment(

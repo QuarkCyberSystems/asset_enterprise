@@ -472,8 +472,9 @@ def _later_shape(fixture, shape, acquired_under, moved_to, amount):
 		from asset_enterprise.restore import restore_asset
 
 		vouchers.append(disposal.scrap_asset(asset, scrap_date=nowdate(), scrapping_type="Damage"))
-		restore_asset(asset)
-		vouchers.append(frappe.db.get_value("Asset", asset, "scrap_reversal_journal_entry"))
+		restored = restore_asset(asset)
+		# the restore's mirror journal, or (an event-posted scrap, R5-3) the Scrap Transaction it reversed under
+		vouchers.append(frappe.db.get_value("Asset", asset, "scrap_reversal_journal_entry") or restored)
 	elif shape == "ava_reversal":
 		ava = frappe.get_doc({
 			"doctype": "Asset Value Adjustment", "asset": asset, "company": company, "date": nowdate(),
@@ -563,3 +564,29 @@ def control_asset_legs(asset_name, fields):
 		   order by gle.posting_date, gle.creation""",
 		asset_name, as_dict=True,
 	)
+
+
+# ---------------------------------------------------------------- the posting vehicle (lease spec §11.3)
+def posting_voucher(doctype_or_ref, name=None):
+	"""The voucher a posting's GL rows sit under: the document's journal when
+	it posted one (before events), else the document itself (R5-2 / R5-3).
+	Called with one name, the name is a journal or a document already."""
+	if name is None:
+		return doctype_or_ref
+	meta = frappe.get_meta(doctype_or_ref)
+	je = frappe.db.get_value(doctype_or_ref, name, "journal_entry") if meta.has_field("journal_entry") else None
+	return je or name
+
+
+def posting_rows(doctype_or_ref, name=None, fields=("account", "debit", "credit", "cost_center")):
+	return frappe.get_all("GL Entry", filters={"voucher_no": posting_voucher(doctype_or_ref, name), "is_cancelled": 0},
+		fields=list(fields), order_by="creation asc, name asc")
+
+
+def original_posted(doctype_or_ref, name=None):
+	"""After a reversal the original posting stays on the record: its journal
+	is still submitted, or its rows under the document are still there."""
+	voucher = posting_voucher(doctype_or_ref, name)
+	if frappe.db.exists("Journal Entry", voucher):
+		return frappe.db.get_value("Journal Entry", voucher, "docstatus") == 1
+	return bool(frappe.db.exists("GL Entry", {"voucher_no": voucher, "is_cancelled": 0}))

@@ -6,6 +6,8 @@ Everything mutating runs inside one savepoint and rolls back.
 import traceback
 
 import frappe
+
+from asset_enterprise.setup.test_fixtures import original_posted
 from frappe.utils import flt, nowdate
 
 
@@ -103,7 +105,7 @@ def _run():
 			and mirror
 			and flt(mirror.hav_delta) == -20_000
 			and hav_after == 120_000
-			and je_docstatus == 1
+			and original_posted("Asset Value Adjustment", ava.name)
 			and reversed_by == reversal_name
 		)
 		print(

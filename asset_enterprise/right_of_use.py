@@ -220,60 +220,6 @@ def accumulated_on(asset, on):
 	return flt(recalculate_asset_values(asset, save=False).get("accumulated_depreciation_value"), 2)
 
 
-def _reset_entry(ava, amount, remark):
-	asset = frappe.get_doc("Asset", ava.asset)
-	aca = frappe.db.get_value("Asset Category Account", {"parent": asset.asset_category, "company_name": asset.company},
-		["fixed_asset_account", "accumulated_depreciation_account"], as_dict=True)
-	debit, credit = (aca.accumulated_depreciation_account, aca.fixed_asset_account) if amount > 0 else (
-		aca.fixed_asset_account, aca.accumulated_depreciation_account)
-	rows = [{"account": debit, "debit_in_account_currency": abs(amount), "reference_type": "Asset", "reference_name": asset.name},
-		{"account": credit, "credit_in_account_currency": abs(amount), "reference_type": "Asset", "reference_name": asset.name}]
-	je = frappe.get_doc({"doctype": "Journal Entry", "voucher_type": "Journal Entry", "company": asset.company,
-		"posting_date": ava.date, "user_remark": remark, "accounts": rows})
-	je.flags.ignore_permissions = True
-	je.submit()
-	ava.db_set("reset_journal_entry", je.name, update_modified=False)
-	return je.name
-
-
-RESET_TYPE = "Lease Remeasurement — Fresh Cost Base"
-
-
-def post_reset(ava):
-	"""Submit of a Lease Remeasurement: the fresh cost base closes
-	accumulated depreciation into cost (Dr Accumulated Depreciation / Cr
-	Fixed Asset), NBV unchanged. The reset is its own treatment, carrying
-	its own entry, so the value fold counts it once. Returns the amount."""
-	from asset_enterprise import tcc
-
-	amount = flt(ava.get("accumulated_depreciation_reset"))
-	if amount <= 0:
-		return 0
-	je = _reset_entry(ava, amount, _("Fresh cost base for {0} by {1}: accumulated depreciation closed into cost").format(
-		ava.asset, ava.name))
-	tcc.apply(source_doc=("Journal Entry", je), category="Remeasurement", transaction_type=RESET_TYPE, asset=ava.asset,
-		posting_date=ava.date, amount=amount, hav_delta=-amount, accum_delta=-amount, journal_entry=je)
-	return amount
-
-
-def mirror_reset(reversal):
-	"""Submit of a Reversal of a Lease Remeasurement: the reset given back,
-	its treatment paired with the mirror entry."""
-	from asset_enterprise import tcc
-
-	amount = flt(reversal.get("accumulated_depreciation_reset"))
-	if not amount:
-		return 0
-	original = frappe.db.get_value("Asset Value Adjustment", reversal.reversal_of_ava, "reset_journal_entry")
-	je = _reset_entry(reversal, amount, _("Reversal {0}: the fresh cost base of {1} given back").format(
-		reversal.name, reversal.reversal_of_ava))
-	ft = frappe.db.get_value("Financial Treatment", {"source_doctype": "Journal Entry", "source_name": original,
-		"status": "Posted"}, "name") if original else None
-	if ft:
-		tcc.reverse(ft, ("Journal Entry", je), posting_date=reversal.date, journal_entry=je)
-	return amount
-
-
 # ---------------------------------------------------------------- derecognition
 def _scrapping_type(company, account):
 	"""The scrapping type a lease derecognition is recorded under; the
