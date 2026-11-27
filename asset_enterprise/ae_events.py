@@ -264,7 +264,11 @@ def post_acquisition(asset, gross, opening_accumulated, fixed_account, accumulat
 
 # ---------------------------------------------------------------- reversal
 def standing(doctype, name):
-	"""The events a document posted that are not reversed, oldest first."""
+	"""The events a document posted that are not reversed, oldest first. A
+	cancelled document has none: core's cancel reversed every row under it
+	(an Asset; AVAs and Scrap Transactions are reversed, never cancelled)."""
+	if frappe.db.get_value(doctype, name, "docstatus") == 2:
+		return []
 	rows = frappe.get_all("Accounting Event", filters={"source_doctype": doctype, "source_name": name,
 		"reverses": ("is", "not set")}, fields=["name", "event_id"], order_by="creation asc")
 	return [r for r in rows if not frappe.db.exists("Accounting Event", {"reverses": r.name})]

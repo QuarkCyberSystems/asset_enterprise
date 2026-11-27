@@ -753,15 +753,18 @@ class EnterpriseAsset(Asset):
 		from asset_enterprise import tcc
 
 		if not ft.journal_entry:
-			# an acquisition posted as an event under the Asset: its engine reversal, under the Asset
+			# an acquisition posted as an event under the Asset: core's cancel
+			# (super().on_cancel, make_reverse_gl_entries) reverses every row
+			# under the Asset voucher, the event's included, so no engine
+			# reversal is posted on top - it would be reversed again
 			from asset_enterprise import ae_events
 
 			self.ignore_linked_doctypes = tuple(
 				set(tuple(self.get("ignore_linked_doctypes") or ()))
 				| {"GL Entry", "Journal Entry", "Financial Treatment", "Asset Activity", "Accounting Event"}
 			)
-			if ae_events.reverse("Asset", self.name, "Asset", self.name, frappe.utils.nowdate(),
-					narration=f"Reversal of the acquisition of {self.name} (asset reversal)"):
+			# (the asset is already docstatus 2 here, so ask whether it posted events at all)
+			if ae_events.posted_by_events("Asset", self.name):
 				tcc.reverse(ft.name, ("Asset", self.name), voucher_type="Asset", voucher_no=self.name)
 			return
 		from asset_enterprise.restore import _mirror_je
