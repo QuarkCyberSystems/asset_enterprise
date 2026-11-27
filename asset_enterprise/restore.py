@@ -30,6 +30,25 @@ from asset_enterprise.status import live_status
 
 
 
+RECEIVER_REVERSAL = "ae_receiver_reversal"
+
+
+def _reversal_on():
+	"""The date a restore posts on: the date a handover source reverses its
+	own side on, while the right-of-use receiver runs it (lease LDR-26);
+	otherwise today."""
+	return getdate(frappe.flags.get(RECEIVER_REVERSAL) or nowdate())
+
+
+def _check_write(asset_name):
+	"""A user restores an asset they may write. The right-of-use receiver
+	reverses on the lease's authority, as its AVA route does (the lease
+	checked its own roles before it asked)."""
+	if frappe.flags.get(RECEIVER_REVERSAL):
+		return
+	frappe.has_permission("Asset", "write", asset_name, throw=True)
+
+
 def _standing_scrap(asset_name, scrap_type="Full Scrap"):
 	"""R5-3: the Scrap Transaction whose events are the asset's standing
 	disposal (posted under it, not reversed), newest first."""
@@ -102,10 +121,11 @@ def restore_asset(asset_name):
 	# The same-period gate keeps this inside the disposal's own period,
 	# but a disposal dated LATER in that period would still be reversed
 	# before it happened — the mirror posts today (VR-022).
-	assert_reversal_not_before_source(asset.disposal_date, nowdate(), _("disposal"))
+	on_date = _reversal_on()
+	assert_reversal_not_before_source(asset.disposal_date, on_date, _("disposal"))
 
 	mirror, voucher, label = _undo(scrap_je, ("Scrap Transaction", scrap),
-		_("Same-period restore of Asset {0}").format(asset.name))
+		_("Same-period restore of Asset {0}").format(asset.name), posting_date=on_date)
 
 	asset.db_set("scrap_reversal_journal_entry", mirror)
 	asset.db_set("status", live_status(asset))
@@ -116,7 +136,8 @@ def restore_asset(asset_name):
 
 	disposal_ft = _disposal_ft(asset.name, scrap_je, ("Scrap Transaction", scrap))
 	if disposal_ft:
-		tcc.reverse(disposal_ft, ("Asset", asset.name), journal_entry=mirror, voucher_type=voucher[0], voucher_no=voucher[1])
+		tcc.reverse(disposal_ft, ("Asset", asset.name), posting_date=on_date, journal_entry=mirror,
+			voucher_type=voucher[0], voucher_no=voucher[1])
 
 	# Future depreciation resumes prospectively. Two traps found in the
 	# 19/08 caller audit: (a) as_of must be the last POSTED row, not
@@ -180,7 +201,7 @@ def restore_partial_scrap(asset_name, financial_treatment, cross_period=0):
 
 	if not enterprise_enabled():
 		frappe.throw(_("Partial scrap restore requires Enterprise Assets."))
-	frappe.has_permission("Asset", "write", asset_name, throw=True)
+	_check_write(asset_name)
 
 	ft = frappe.get_doc("Financial Treatment", financial_treatment)
 	if ft.asset != asset_name or ft.transaction_category != "Disposal":
@@ -193,7 +214,8 @@ def restore_partial_scrap(asset_name, financial_treatment, cross_period=0):
 		_same_period_gate(asset, ft.posting_date, partial=True)
 	# VR-022 applies to the partial path too: the mirror posts today, and
 	# a scrap dated ahead of today would be reversed before it happened.
-	assert_reversal_not_before_source(ft.posting_date, nowdate(), _("partial scrap"))
+	on_date = _reversal_on()
+	assert_reversal_not_before_source(ft.posting_date, on_date, _("partial scrap"))
 
 	mirror, voucher, label = _undo(
 		ft.journal_entry,
@@ -201,11 +223,13 @@ def restore_partial_scrap(asset_name, financial_treatment, cross_period=0):
 		_("Partial scrap restore of Asset {0}{1}").format(
 			asset_name, _(" (cross-period)") if cint(cross_period) else ""
 		),
+		posting_date=on_date,
 	)
 
 	from asset_enterprise import tcc
 
-	tcc.reverse(ft.name, ("Asset", asset_name), journal_entry=mirror, voucher_type=voucher[0], voucher_no=voucher[1])
+	tcc.reverse(ft.name, ("Asset", asset_name), posting_date=on_date, journal_entry=mirror, voucher_type=voucher[0],
+		voucher_no=voucher[1])
 
 	# Resume from the last posted row; the restore date is the
 	# rate-change boundary (value comes back today — days before it stay
@@ -223,7 +247,7 @@ def restore_partial_scrap(asset_name, financial_treatment, cross_period=0):
 		supersede_and_regenerate(
 			asset_name,
 			as_of_date=getdate(last_posted) if last_posted else None,
-			rate_change_date=getdate(nowdate()),
+			rate_change_date=on_date,
 			reason=_("Partial scrap restored via {0}").format(label),
 			missing_ok=True,
 		)
@@ -300,7 +324,7 @@ def cross_period_restore(asset_name, restore_date=None):
 
 	if not enterprise_enabled():
 		frappe.throw(_("Cross-period restore requires Enterprise Assets to be enabled."))
-	frappe.has_permission("Asset", "write", asset_name, throw=True)
+	_check_write(asset_name)
 
 	asset = frappe.get_doc("Asset", asset_name)
 	scrap_je = asset.get("journal_entry_for_scrap")
@@ -308,7 +332,7 @@ def cross_period_restore(asset_name, restore_date=None):
 	if asset.status != "Scrapped" or not (scrap_je or scrap):
 		frappe.throw(_("Asset {0} is not scrapped — nothing to restore.").format(asset_name))
 
-	restore_date = getdate(restore_date or nowdate())
+	restore_date = getdate(restore_date or _reversal_on())
 	disposal_date = getdate(asset.disposal_date)
 	# VR-022: the restore may be in a LATER period — that is what Path 3
 	# is for — but never in an earlier one than the disposal it reverses.
@@ -319,6 +343,8 @@ def cross_period_restore(asset_name, restore_date=None):
 		_("Cross-period restore (Path 3) of Asset {0} — value as of disposal {1}").format(
 			asset.name, disposal_date
 		),
+		# the receiver's reversal posts on its date (LDR-26); a user's on the day it is made
+		posting_date=restore_date if frappe.flags.get(RECEIVER_REVERSAL) else None,
 	)
 
 	asset.db_set("scrap_reversal_journal_entry", mirror)
@@ -329,7 +355,8 @@ def cross_period_restore(asset_name, restore_date=None):
 
 	disposal_ft = _disposal_ft(asset.name, scrap_je, ("Scrap Transaction", scrap))
 	if disposal_ft:
-		tcc.reverse(disposal_ft, ("Asset", asset.name), journal_entry=mirror, voucher_type=voucher[0], voucher_no=voucher[1])
+		tcc.reverse(disposal_ft, ("Asset", asset.name), posting_date=restore_date if frappe.flags.get(RECEIVER_REVERSAL)
+			else None, journal_entry=mirror, voucher_type=voucher[0], voucher_no=voucher[1])
 
 	# Schedule resumes FROM THE DISPOSAL DATE; the first regenerated row
 	# catches up every disposed period in one entry (posted on the next

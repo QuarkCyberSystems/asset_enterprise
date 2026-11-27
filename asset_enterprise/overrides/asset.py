@@ -659,11 +659,11 @@ class EnterpriseAsset(Asset):
 			# lease spec §11.3: a right-of-use asset's acquisition posts as an
 			# event under the Asset, on the commencement date; not an opening balance
 			posting_date = self.get("purchase_date") or self.get("available_for_use_date")
-			ae_events.post_acquisition(self, gross, opening_accum, aca.fixed_asset_account, aca.accumulated_depreciation_account,
-				rou_clearing, posting_date, offset_dims=rou_dims,
+			event = ae_events.post_acquisition(self, gross, opening_accum, aca.fixed_asset_account,
+				aca.accumulated_depreciation_account, rou_clearing, posting_date, offset_dims=rou_dims,
 				remark=_("Right-of-use recognition of {0} from {1}").format(self.name, self.get("raised_by_document")))
 			tcc.apply(source_doc=("Asset", self.name), category="Addition", transaction_type="Existing-Asset Opening",
-				asset=self.name, posting_date=posting_date, amount=gross, voucher_type="Asset", voucher_no=self.name)
+				asset=self.name, posting_date=posting_date, amount=gross, voucher_type="Accounting Event", voucher_no=event)
 			return
 
 		je = frappe.get_doc(
@@ -753,19 +753,22 @@ class EnterpriseAsset(Asset):
 		from asset_enterprise import tcc
 
 		if not ft.journal_entry:
-			# an acquisition posted as an event under the Asset: core's cancel
-			# (super().on_cancel, make_reverse_gl_entries) reverses every row
-			# under the Asset voucher, the event's included, so no engine
-			# reversal is posted on top - it would be reversed again
+			# an acquisition posted as an event (its own voucher, never the
+			# Asset's, which core's cancel reverses wholesale): the engine
+			# reversal, on the day of the reversal (LDR-26), under its own
+			# reversal event; the treatments pair on it
 			from asset_enterprise import ae_events
 
 			self.ignore_linked_doctypes = tuple(
 				set(tuple(self.get("ignore_linked_doctypes") or ()))
 				| {"GL Entry", "Journal Entry", "Financial Treatment", "Asset Activity", "Accounting Event"}
 			)
-			# (the asset is already docstatus 2 here, so ask whether it posted events at all)
-			if ae_events.posted_by_events("Asset", self.name):
-				tcc.reverse(ft.name, ("Asset", self.name), voucher_type="Asset", voucher_no=self.name)
+			on_date = frappe.flags.get("ae_reversal_date") or frappe.utils.nowdate()
+			reversed_by = ae_events.reverse("Asset", self.name, "Asset", self.name, on_date,
+				narration=_("Reversal of the acquisition of {0} (asset reversal)").format(self.name))
+			if reversed_by:
+				tcc.reverse(ft.name, ("Asset", self.name), posting_date=on_date, voucher_type="Accounting Event",
+					voucher_no=reversed_by[0])
 			return
 		from asset_enterprise.restore import _mirror_je
 

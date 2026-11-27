@@ -202,6 +202,21 @@ def partial_scrap_asset(
 		assert_depreciation_current(
 			asset_name, getdate(scrap_date or today()), _("partial scrap")
 		)
+	# Lease LDR-27 (IFRS 16.46(a)): a right-of-use partial scrap is a lease
+	# scope decrease, measured on the carrying amount at its effective date,
+	# so the days since the last posted period are depreciated first - as a
+	# full scrap does - and the schedule is rebuilt to the asset's full life
+	# after the scrap below. Owned assets keep VR-043 (no automatic catch-up).
+	prorated = False
+	if asset.calculate_depreciation:
+		from asset_enterprise.right_of_use import is_right_of_use_asset
+		from erpnext.assets.doctype.asset.depreciation import depreciate_asset
+
+		if is_right_of_use_asset(asset.name):
+			depreciate_asset(asset, getdate(scrap_date or today()),
+				_("Depreciated to the partial scrap on {0}").format(getdate(scrap_date or today())))
+			asset.reload()
+			prorated = True
 
 	if composite_component:
 		# Child tables must be queried with their parent doctype named —
@@ -275,15 +290,25 @@ def partial_scrap_asset(
 	# §4.11: the event date is passed as-is; the engine applies the one
 	# rule for every value event — the new rate from the event day, the
 	# boundary never earlier than the last posted period.
+	horizon = None
+	if prorated:
+		# the proration ended the schedule at the scrap date: its life comes
+		# from the finance book again, as after a full scrap's restore
+		from asset_enterprise.depreciation import schedule_horizon_from_life
+
+		horizon = schedule_horizon_from_life(asset.name)
 	try:
 		supersede_and_regenerate(
 			asset.name,
 			as_of_date=getdate(last_posted) if last_posted else None,
 			rate_change_date=getdate(scrap_date) if last_posted else None,
+			end_of_life_override=horizon,
 			reason=_("Partial scrap via {0}").format(je or scrap),
 			missing_ok=True,
 		)
 	except frappe.ValidationError:
+		if prorated:
+			raise  # a prorated right-of-use asset must come back with its schedule
 		pass
 	# Order matters: the Scrap Transaction is the RECORD of this scrap and
 	# validates that the component is still an Active Merge Log row. Flip

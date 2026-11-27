@@ -306,30 +306,46 @@ class RightOfUseReceiver:
 			raised.append((doc.doctype, doc.name))
 		return raised
 
-	def reverse_document(self, doctype, name, reference):
+	def reverse_document(self, doctype, name, reference, posting_date=None):
+		"""Reverse one document this receiver raised, on the lease's reversal
+		date (LDR-26: both halves of a reversal on the day it is made, never
+		before the original's own date); undated, on the original's date for
+		an adjustment and today for the rest, as before."""
 		from qcs_platform import handover
 
-		doc = frappe.get_doc(doctype, name)
-		if doctype == "Asset":
-			out = _reverse_asset(doc)
-		elif doctype == "Asset Value Adjustment":
-			from asset_enterprise.reversal import reverse
+		from asset_enterprise.restore import RECEIVER_REVERSAL
 
-			out = reverse(doctype, name, posting_date=doc.date, check_permission=False, date_gated=True)
-		elif doctype == "Scrap Transaction":
-			out = _restore(doc)
-		else:
-			frappe.throw(_("{0} is not a right-of-use document.").format(doctype))
+		doc = frappe.get_doc(doctype, name)
+		on_date = getdate(posting_date) if posting_date else None
+		previous = frappe.flags.get(RECEIVER_REVERSAL)
+		frappe.flags[RECEIVER_REVERSAL] = on_date or getdate(frappe.utils.nowdate())
+		try:
+			if doctype == "Asset":
+				out = _reverse_asset(doc, on_date)
+			elif doctype == "Asset Value Adjustment":
+				from asset_enterprise.reversal import reverse
+
+				out = reverse(doctype, name, posting_date=on_date or doc.date, check_permission=False, date_gated=True)
+			elif doctype == "Scrap Transaction":
+				out = _restore(doc)
+			else:
+				frappe.throw(_("{0} is not a right-of-use document.").format(doctype))
+		finally:
+			frappe.flags[RECEIVER_REVERSAL] = previous
 		handover.release(frappe.get_doc(doctype, name))
 		return out
 
 
-def _reverse_asset(asset):
+def _reverse_asset(asset, on_date=None):
 	"""A recognition is undone while nothing has depreciated: the asset's
-	own reversal mirrors its opening entry (GAP-001 §12.2)."""
+	own reversal mirrors its acquisition (GAP-001 §12.2), on `on_date`."""
 	asset.flags.ignore_permissions = True
 	asset.flags.right_of_use_push = True
-	asset.cancel()
+	frappe.flags.ae_reversal_date = on_date
+	try:
+		asset.cancel()
+	finally:
+		frappe.flags.ae_reversal_date = None
 	return asset.name
 
 
@@ -341,9 +357,13 @@ def _restore(scrap):
 			return restore.restore_asset(scrap.asset)
 		except frappe.ValidationError:
 			frappe.clear_last_message()
-			return restore.cross_period_restore(scrap.asset, restore_date=scrap.transaction_date)
-	ft = frappe.db.get_value("Financial Treatment", {"asset": scrap.asset, "journal_entry": scrap.journal_entry,
-		"status": "Posted"}, "name")
+			return restore.cross_period_restore(scrap.asset, restore_date=restore._reversal_on())
+	# the scrap's own treatment: under its journal (a scrap posted before
+	# events) or under the Scrap Transaction itself (R5-3)
+	filters = {"asset": scrap.asset, "status": "Posted", "transaction_category": "Disposal"}
+	filters.update({"journal_entry": scrap.journal_entry} if scrap.get("journal_entry")
+		else {"voucher_type": "Scrap Transaction", "voucher_no": scrap.name})
+	ft = frappe.db.get_value("Financial Treatment", filters, "name")
 	if not ft:
 		frappe.throw(_("{0} has no posted treatment to restore.").format(scrap.name))
 	try:

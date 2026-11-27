@@ -41,6 +41,8 @@ START = date(2000, 1, 1)
 VALUE_ADJUSTMENT = "asset.value_adjustment"
 DISPOSAL = "asset.disposal"
 ACQUISITION = "asset.acquisition"
+# the ledger voucher of each event type: its source document, or the event itself
+EVENT_VOUCHER = {VALUE_ADJUSTMENT: "source", DISPOSAL: "source", ACQUISITION: "event"}
 
 FIXED = "AE_FIXED_ASSET"
 ACCUMULATED = "AE_ACCUMULATED_DEPRECIATION"
@@ -140,10 +142,10 @@ def event_id(doctype, name, kind, part=None):
 	return "/".join(str(p) for p in ("asset", frappe.scrub(doctype), name, kind, part) if p)
 
 
-def _emit(event):
+def _emit(event, voucher="source"):
 	from qcs_platform import posting
 
-	posting.emit([event], voucher="source")
+	posting.emit([event], voucher=voucher)
 	from qcs_platform.posting.store import name_for
 
 	return name_for(event.id)
@@ -240,7 +242,11 @@ def post_disposal(scrap_name, asset, posting_date, accumulated_account, accumula
 def post_acquisition(asset, gross, opening_accumulated, fixed_account, accumulated_account, offset_account, posting_date,
 		offset_dims=None, remark=None):
 	"""A right-of-use asset booked as acquired from its lease's clearing
-	account, under the Asset (lease spec §11.2, the opening rows GAP-001 built)."""
+	account (lease spec §11.2, the opening rows GAP-001 built). The event is
+	the Asset's, and is its own voucher, as the opening journal was: core's
+	cancel of the Asset reverses every row under the Asset voucher, so the
+	acquisition must not post there or the asset's reversal (`reverse`, an
+	event voucher too) would be reversed a second time by core."""
 	nbv = flt(gross) - flt(opening_accumulated)
 	rows = [{"account": fixed_account, "debit_in_account_currency": flt(gross), "cost_center": asset.get("cost_center"),
 		"reference_type": "Asset", "reference_name": asset.name}]
@@ -259,16 +265,12 @@ def post_acquisition(asset, gross, opening_accumulated, fixed_account, accumulat
 		_amount("nbv", nbv, asset.name) if nbv else None]
 	event = _event(ACQUISITION, asset, "acquisition", posting_date, amounts, dims,
 		{FIXED: fixed_account, ACCUMULATED: accumulated_account, OFFSET: offset_account}, narration=remark)
-	return _emit(event)
+	return _emit(event, voucher=EVENT_VOUCHER[ACQUISITION])
 
 
 # ---------------------------------------------------------------- reversal
 def standing(doctype, name):
-	"""The events a document posted that are not reversed, oldest first. A
-	cancelled document has none: core's cancel reversed every row under it
-	(an Asset; AVAs and Scrap Transactions are reversed, never cancelled)."""
-	if frappe.db.get_value(doctype, name, "docstatus") == 2:
-		return []
+	"""The events a document posted that are not reversed, oldest first."""
 	rows = frappe.get_all("Accounting Event", filters={"source_doctype": doctype, "source_name": name,
 		"reverses": ("is", "not set")}, fields=["name", "event_id"], order_by="creation asc")
 	return [r for r in rows if not frappe.db.exists("Accounting Event", {"reverses": r.name})]
@@ -281,7 +283,8 @@ def posted_by_events(doctype, name):
 
 def reverse(doctype, name, by_doctype, by_name, on_date, narration=None):
 	"""The engine reversal of a document's standing events, posted under the
-	reversing document on its date. Returns the reversal events' names."""
+	reversing document on its date (an acquisition's reversal under its own
+	reversal event, as the acquisition was). Returns the reversal events' names."""
 	from qcs_platform import posting
 	from qcs_platform.posting.store import name_for
 
@@ -290,6 +293,7 @@ def reverse(doctype, name, by_doctype, by_name, on_date, narration=None):
 		return []
 	ids = [e.event_id for e in events]
 	reversal_ids = [f"{i}/reversal/{frappe.scrub(by_doctype)}/{by_name}" for i in ids]
+	voucher = EVENT_VOUCHER[ACQUISITION] if doctype == "Asset" else "source"
 	posting.reverse(ids, reversal_id=reversal_ids, occurred_on=getdate(on_date), source=(by_doctype, by_name, None),
-		voucher="source", narration=narration or f"{by_doctype} {by_name}")
+		voucher=voucher, narration=narration or f"{by_doctype} {by_name}")
 	return [name_for(i) for i in reversal_ids]
