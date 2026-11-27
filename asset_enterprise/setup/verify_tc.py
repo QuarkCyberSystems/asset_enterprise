@@ -161,6 +161,25 @@ def _gl(voucher):
 	)
 
 
+def _legs(voucher):
+	"""{(account, total debit, total credit)} of a voucher. An event posts one
+	row per move (Cr Fixed Asset once against the accumulated depreciation,
+	once against the loss) where the journal had one row per account; the
+	net position per account is the same (R5-6), and it is what is asserted."""
+	totals = {}
+	for r in _gl(voucher):
+		dr, cr = totals.get(r.account, (0.0, 0.0))
+		totals[r.account] = (dr + flt(r.debit), cr + flt(r.credit))
+	return {(account, flt(dr, 2), flt(cr, 2)) for account, (dr, cr) in totals.items()}
+
+
+def _ft_voucher(filters):
+	"""The voucher a treatment's posting sits under: its journal, or (an
+	event-posted AVA or scrap, R5-2 / R5-3) the document it posted under."""
+	ft = frappe.db.get_value("Financial Treatment", filters, ["journal_entry", "voucher_no"], as_dict=True)
+	return ft and (ft.journal_entry or ft.voucher_no)
+
+
 def _je_of_asset(asset, transaction_type=None):
 	filters = {"asset": asset, "status": "Posted"}
 	if transaction_type:
@@ -937,23 +956,34 @@ def tc011():
 			"historical_asset_value_after",
 			"net_book_value_after",
 			"linked_journal_entry",
+			"source_doctype",
+			"source_name",
 		],
 		order_by="creation",
 	)
+	from asset_enterprise.setup.test_fixtures import posting_rows
+
+	def posted(r):
+		# its journal, or (an event-posted AVA, R5-2) its source document is the voucher
+		return r.linked_journal_entry or (r.source_doctype and r.source_name
+			and bool(posting_rows(r.source_doctype, r.source_name)))
+
 	complete = [
 		r
 		for r in rows
-		if r.transaction_category and flt(r.transaction_amount) and r.linked_journal_entry
+		if r.transaction_category and flt(r.transaction_amount) and posted(r)
 		and r.historical_asset_value_after is not None
 		and r.net_book_value_after is not None
 	]
-	ok = len(complete) >= 2  # depreciation + revaluation on this asset
+	# depreciation + revaluation on this asset
+	ok = len(complete) >= 2 and any(r.source_doctype == "Asset Value Adjustment" for r in complete)
 	return (
 		("PASS" if ok else "FAIL"),
 		f"{len(rows)} financial history rows, {len(complete)} carry category+amount+HAV/NBV-after+JE: "
 		+ "; ".join(
 			f"{r.transaction_category} {flt(r.transaction_amount):,.0f} "
-			f"HAV {flt(r.historical_asset_value_after):,.0f} NBV {flt(r.net_book_value_after):,.0f} {r.linked_journal_entry}"
+			f"HAV {flt(r.historical_asset_value_after):,.0f} NBV {flt(r.net_book_value_after):,.0f} "
+			f"{r.linked_journal_entry or r.source_name}"
 			for r in rows[:3]
 		),
 	)
@@ -1464,11 +1494,15 @@ def tc023():
 		{"user_remark": ("like", f"Invoice delta transfer for {pi.name}%"), "docstatus": 1},
 		"name",
 	)
-	ava_je = frappe.db.get_value(
+	from asset_enterprise.setup.test_fixtures import posting_voucher
+
+	ava = frappe.db.get_value(
 		"Asset Value Adjustment",
 		{"asset": asset_name, "transaction_type": "Invoice Adjustment", "docstatus": 1},
-		"journal_entry",
+		"name",
 	)
+	# the AVA's journal, or (R5-2) the AVA itself
+	ava_je = posting_voucher("Asset Value Adjustment", ava) if ava else None
 	arbnb = frappe.db.get_value("Company", company, "asset_received_but_not_billed")
 	fa_account = _account(company, "Fixed Asset")
 
@@ -1879,16 +1913,23 @@ def tc030a():
 	from asset_enterprise.asset_values import recalculate_asset_values
 	from asset_enterprise.restore import restore_asset
 
+	from asset_enterprise.setup.test_fixtures import own_rows, reversal_rows
+
 	disposal.scrap_asset(asset.name, scrapping_type="Damage")
-	scrap_je = frappe.db.get_value(
-		"Financial Treatment",
-		{"asset": asset.name, "transaction_type": ("like", "%Scrap%")},
-		"journal_entry",
-	)
+	# the scrap's journal, or (R5-3) the Scrap Transaction it posted under
+	scrap_je = _ft_voucher({"asset": asset.name, "transaction_type": ("like", "%Scrap%")})
+	scrap_doctype = "Journal Entry" if frappe.db.exists("Journal Entry", scrap_je) else "Scrap Transaction"
 	restore_asset(asset.name)
 
-	mirror = frappe.db.get_value("Asset", asset.name, "scrap_reversal_journal_entry")
-	scrap_still_posted = frappe.db.get_value("Journal Entry", scrap_je, "docstatus") == 1 if scrap_je else None
+	# the restore: the mirror journal, or the engine reversal of the scrap's
+	# events under its Scrap Transaction; the scrap's own rows stay posted
+	restore_rows = reversal_rows(scrap_doctype, scrap_je, ("account", "debit", "credit", "voucher_no")) if scrap_je else []
+	mirror = (frappe.db.get_value("Asset", asset.name, "scrap_reversal_journal_entry")
+		or (restore_rows and restore_rows[0].voucher_no))
+	if scrap_doctype == "Journal Entry":
+		scrap_still_posted = frappe.db.get_value("Journal Entry", scrap_je, "docstatus") == 1 if scrap_je else None
+	else:
+		scrap_still_posted = bool(own_rows(scrap_doctype, scrap_je))
 	values = recalculate_asset_values(asset.name, save=False)
 	status = frappe.db.get_value("Asset", asset.name, "status")
 	ok = (
@@ -2048,12 +2089,8 @@ def tc032():
 	from asset_enterprise.asset_values import recalculate_asset_values
 
 	disposal.partial_scrap_asset(asset.name, percentage=30, scrapping_type="Obsolescence")
-	ft = frappe.db.get_value(
-		"Financial Treatment",
-		{"asset": asset.name, "transaction_type": ("like", "%Partial%"), "status": "Posted"},
-		"journal_entry",
-	)
-	legs = {(r.account, flt(r.debit, 2), flt(r.credit, 2)) for r in _gl(ft)} if ft else set()
+	ft = _ft_voucher({"asset": asset.name, "transaction_type": ("like", "%Partial%"), "status": "Posted"})
+	legs = _legs(ft) if ft else set()
 	want = {
 		(_account(company, "Accumulated Depreciation"), 60_000.00, 0.00),
 		(loss_account, 240_000.00, 0.00),
@@ -2083,12 +2120,8 @@ def tc033():
 	from asset_enterprise import disposal
 
 	disposal.scrap_asset(asset.name, scrapping_type="Donation")
-	ft = frappe.db.get_value(
-		"Financial Treatment",
-		{"asset": asset.name, "transaction_type": ("like", "%Scrap%"), "status": "Posted"},
-		"journal_entry",
-	)
-	legs = {(r.account, flt(r.debit, 2), flt(r.credit, 2)) for r in _gl(ft)} if ft else set()
+	ft = _ft_voucher({"asset": asset.name, "transaction_type": ("like", "%Scrap%"), "status": "Posted"})
+	legs = _legs(ft) if ft else set()
 	want = {
 		(_account(company, "Accumulated Depreciation"), 300_000.00, 0.00),
 		(donation, 600_000.00, 0.00),
@@ -2462,12 +2495,8 @@ def tc031():
 	disposal.partial_scrap_asset(
 		asset.name, scrap_value=100_000, scrapping_type="Damage", scrap_date=scrap_day
 	)
-	ft = frappe.db.get_value(
-		"Financial Treatment",
-		{"asset": asset.name, "transaction_type": ("like", "%Partial%"), "status": "Posted"},
-		"journal_entry",
-	)
-	legs = {(r.account, flt(r.debit, 2), flt(r.credit, 2)) for r in _gl(ft)} if ft else set()
+	ft = _ft_voucher({"asset": asset.name, "transaction_type": ("like", "%Partial%"), "status": "Posted"})
+	legs = _legs(ft) if ft else set()
 	want = {
 		(_account(company, "Accumulated Depreciation"), 75_890.41, 0.00),
 		(loss, 24_109.59, 0.00),
@@ -2620,9 +2649,10 @@ def tc044a():
 	ava.flags.ignore_permissions = True
 	ava.insert()
 	ava.submit()
-	original_je = ava.get("journal_entry") or frappe.db.get_value(
-		"Asset Value Adjustment", ava.name, "journal_entry"
-	)
+	from asset_enterprise.setup.test_fixtures import original_posted, posting_voucher
+
+	# the AVA's journal, or (R5-2) the AVA itself
+	original_je = posting_voucher("Asset Value Adjustment", ava.name)
 	ava.reload()
 	ava.reverse()
 
@@ -2630,11 +2660,13 @@ def tc044a():
 		"Asset Value Adjustment", {"reversal_of_ava": ava.name, "docstatus": 1},
 		["name", "journal_entry"], as_dict=True,
 	)
-	original_still = frappe.db.get_value("Journal Entry", original_je, "docstatus") == 1 if original_je else None
+	original_still = original_posted("Asset Value Adjustment", ava.name)
 	from asset_enterprise.asset_values import recalculate_asset_values
 
 	hav = flt(recalculate_asset_values(asset.name, save=False)["historical_asset_value"], 2)
-	mirror_legs = {(r.account, flt(r.debit, 2), flt(r.credit, 2)) for r in _gl(reversal.journal_entry)} if reversal and reversal.journal_entry else set()
+	# the mirror journal, or the engine reversal under the Reversal AVA
+	mirror_legs = ({(r.account, flt(r.debit, 2), flt(r.credit, 2))
+		for r in _gl(posting_voucher("Asset Value Adjustment", reversal.name))} if reversal else set())
 	ok = (
 		reversal
 		and original_still
@@ -3134,12 +3166,8 @@ def tc048():
 
 	disposal.partial_scrap_asset(composite.name, scrap_value=7_500_000,
 	                             scrapping_type="Obsolescence")
-	ft = frappe.db.get_value(
-		"Financial Treatment",
-		{"asset": composite.name, "transaction_type": ("like", "%Partial%"), "status": "Posted"},
-		"journal_entry",
-	)
-	legs = {(r.account, flt(r.debit, 2), flt(r.credit, 2)) for r in _gl(ft)} if ft else set()
+	ft = _ft_voucher({"asset": composite.name, "transaction_type": ("like", "%Partial%"), "status": "Posted"})
+	legs = _legs(ft) if ft else set()
 	want = {
 		(_account(company, "Accumulated Depreciation"), 2_587_500.00, 0.00),
 		(loss, 4_912_500.00, 0.00),
@@ -3245,14 +3273,22 @@ def tc043():
 	from asset_enterprise.restore import restore_partial_scrap
 
 	disposal.partial_scrap_asset(asset.name, scrap_value=100_000, scrapping_type="Damage")
+	from asset_enterprise.setup.test_fixtures import own_rows, reversal_rows
+
 	ft = frappe.db.get_value(
 		"Financial Treatment",
 		{"asset": asset.name, "transaction_type": ("like", "%Partial%"), "status": "Posted"},
-		["name", "journal_entry"], as_dict=True,
+		["name", "journal_entry", "voucher_type", "voucher_no"], as_dict=True,
 	)
 	restore_partial_scrap(asset.name, ft.name)
 	values = recalculate_asset_values(asset.name, save=False)
-	original_posted = frappe.db.get_value("Journal Entry", ft.journal_entry, "docstatus") == 1
+	if ft.journal_entry:
+		original_posted = frappe.db.get_value("Journal Entry", ft.journal_entry, "docstatus") == 1
+	else:
+		# R5-3: the partial scrap's own rows stay under its Scrap Transaction,
+		# beside the restore's engine reversal of them
+		original_posted = bool(own_rows(ft.voucher_type, ft.voucher_no)) and bool(
+			reversal_rows(ft.voucher_type, ft.voucher_no))
 	ok = (
 		flt(values["historical_asset_value"], 2) == 2_000_000.00
 		and flt(values["accumulated_depreciation_value"], 2) == 1_517_808.22
@@ -3370,7 +3406,10 @@ def tc044b():
 	ava.flags.ignore_permissions = True
 	ava.insert()
 	ava.submit()
-	ava_je = frappe.db.get_value("Asset Value Adjustment", ava.name, "journal_entry")
+	from asset_enterprise.setup.test_fixtures import original_posted, posting_voucher
+
+	# the AVA's journal, or (R5-2) the AVA itself
+	ava_je = posting_voucher("Asset Value Adjustment", ava.name)
 
 	# one period posted AFTER the revaluation, reflecting the new value
 	_post_through(asset.name, "2026-06-30")
@@ -3385,12 +3424,13 @@ def tc044b():
 		["name", "journal_entry", "difference_amount"], as_dict=True,
 	)
 	originals_posted = (
-		frappe.db.get_value("Journal Entry", ava_je, "docstatus") == 1
+		original_posted("Asset Value Adjustment", ava.name)
 		and (frappe.db.get_value("Journal Entry", depr_je, "docstatus") == 1 if depr_je else False)
 	)
+	# the mirror journal, or the engine reversal under the Reversal AVA
 	mirror_legs = (
-		{(r.account, flt(r.debit, 2), flt(r.credit, 2)) for r in _gl(reversal.journal_entry)}
-		if reversal and reversal.journal_entry
+		{(r.account, flt(r.debit, 2), flt(r.credit, 2)) for r in _gl(posting_voucher("Asset Value Adjustment", reversal.name))}
+		if reversal
 		else set()
 	)
 	from asset_enterprise.asset_values import recalculate_asset_values

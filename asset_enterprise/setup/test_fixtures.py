@@ -484,12 +484,12 @@ def _later_shape(fixture, shape, acquired_under, moved_to, amount):
 		ava.flags.ignore_permissions = True
 		ava.insert()
 		ava.submit()
-		vouchers.append(ava.journal_entry)
+		# the AVA's journal, or (R5-2) the AVA itself; the reversal likewise under the Reversal AVA
+		vouchers.append(posting_voucher("Asset Value Adjustment", ava.name))
 		from asset_enterprise import reversal as reversal_mod
 
 		counter = reversal_mod.reverse("Asset Value Adjustment", ava.name, check_permission=False)
-		reversal = frappe.db.get_value("Asset Value Adjustment", counter, "journal_entry")
-		vouchers.append(reversal)
+		vouchers.append(posting_voucher("Asset Value Adjustment", counter))
 	else:  # the sales
 		sale_dims = (moved_to or {}) if shape == "blank_sale" else acquired_under
 		si = _sell(asset, company, SALE_PROCEEDS, {k: v for k, v in sale_dims.items() if k != "target_cost_center"})
@@ -590,3 +590,34 @@ def original_posted(doctype_or_ref, name=None):
 	if frappe.db.exists("Journal Entry", voucher):
 		return frappe.db.get_value("Journal Entry", voucher, "docstatus") == 1
 	return bool(frappe.db.exists("GL Entry", {"voucher_no": voucher, "is_cancelled": 0}))
+
+
+def _own_events(doctype, name):
+	return frappe.get_all("Accounting Event", filters={"source_doctype": doctype, "source_name": name,
+		"reverses": ("is", "not set")}, pluck="name")
+
+
+def _event_rows(events, fields):
+	if not events:
+		return []
+	return frappe.get_all("GL Entry", filters={"accounting_event": ("in", events), "is_cancelled": 0},
+		fields=list(fields), order_by="creation asc, name asc")
+
+
+def own_rows(doctype, name, fields=("account", "debit", "credit", "cost_center")):
+	"""A document's own posting rows, without a reversal posted under the
+	same voucher (a scrap and its restore share the Scrap Transaction, R5-3):
+	the rows of its own events, or its journal's rows when it posted one."""
+	events = _own_events(doctype, name)
+	return _event_rows(events, fields) if events else posting_rows(doctype, name, fields)
+
+
+def reversal_rows(doctype, name, fields=("account", "debit", "credit", "cost_center")):
+	"""The rows that reverse a document's posting: the engine reversal of its
+	events (found by the reversal event's link to the original, under
+	whichever document reversed it), or the mirror of its journal."""
+	events = _own_events(doctype, name)
+	if events:
+		return _event_rows(frappe.get_all("Accounting Event", filters={"reverses": ("in", events)}, pluck="name"), fields)
+	mirror = frappe.db.get_value("Journal Entry", {"reversal_of": posting_voucher(doctype, name), "docstatus": 1}, "name")
+	return posting_rows(mirror, fields=fields) if mirror else []
