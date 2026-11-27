@@ -38,7 +38,11 @@ class ScrapTransaction(Document):
 		):
 			frappe.throw(_("Partial Scrap requires a Scrap Value or a Percentage."))
 
-		self._set_posting_accounts()
+		# IFRS 16: a right-of-use asset is derecognised by its lease, to the lease's clearing account
+		from asset_enterprise.right_of_use import validate_scrap
+
+		if not validate_scrap(self):
+			self._set_posting_accounts()
 
 	def _set_posting_accounts(self):
 		"""Client, 20/08: the transaction SHOWS where it will post.

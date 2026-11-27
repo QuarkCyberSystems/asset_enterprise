@@ -1480,7 +1480,7 @@ def find_category_side_violations(company=None):
 	return out
 
 
-_VALUE_EVENT_CATEGORIES = ("Addition", "Disposal", "Impairment", "Revaluation", "Useful Life Adjustment")
+_VALUE_EVENT_CATEGORIES = ("Addition", "Disposal", "Impairment", "Revaluation", "Useful Life Adjustment", "Remeasurement")
 
 
 def find_multi_event_months(company=None, asset=None):

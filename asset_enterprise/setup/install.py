@@ -17,6 +17,7 @@ TRANSACTION_CATEGORIES = [
 	("Revaluation", "Upward fair-value revaluation to OCI (IAS 16). No downward variant — that is Impairment."),
 	("Useful Life Adjustment", "Extends or shortens useful life; prospective schedule recalc, no direct value GL."),
 	("Depreciation", "Periodic consumption of the depreciable base via the daily-rate engine."),
+	("Remeasurement", "IFRS 16 lease remeasurement: value moves against the lease's clearing account; no OCI, no P&L."),
 ]
 
 SCRAPPING_TYPES = [
@@ -29,6 +30,9 @@ SCRAPPING_TYPES = [
 	"Missing Asset",
 	"Physically Scrapped",
 	"Stolen Asset",
+	# IFRS 16: a right-of-use asset leaves the books with its lease, its
+	# disposal posted to the lease's clearing account (right_of_use.py)
+	"Right-of-use Derecognition",
 ]
 
 

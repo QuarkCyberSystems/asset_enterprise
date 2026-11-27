@@ -22,10 +22,13 @@ def run():
 		ok = ok and bool(exists)
 
 	# 2. Seeds
+	from asset_enterprise.setup.install import SCRAPPING_TYPES, TRANSACTION_CATEGORIES
+
 	tc = frappe.db.count("Transaction Category")
 	st = frappe.db.count("Scrapping Type")
-	print(f"seeds   Transaction Category={tc} (want 6)  Scrapping Type={st} (want 9)")
-	ok = ok and tc == 6 and st == 9
+	want_tc, want_st = len(TRANSACTION_CATEGORIES), len(SCRAPPING_TYPES)
+	print(f"seeds   Transaction Category={tc} (want {want_tc})  Scrapping Type={st} (want {want_st})")
+	ok = ok and tc == want_tc and st == want_st
 
 	# 3. Custom fields spot checks
 	checks = [

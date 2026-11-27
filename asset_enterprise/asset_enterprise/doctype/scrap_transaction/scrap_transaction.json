@@ -25,6 +25,7 @@
   "posting_section",
   "journal_entry",
   "reversal_journal_entry",
+  "raised_by_document",
   "amended_from"
  ],
  "fields": [
@@ -165,6 +166,14 @@
    "description": "The mirror entry that reversed this scrap. The original stays posted."
   },
   {
+   "fieldname": "raised_by_document",
+   "fieldtype": "Data",
+   "label": "Raised By",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "raised_by_document"
+  },
+  {
    "fieldname": "amended_from",
    "fieldtype": "Link",
    "label": "Amended From",
@@ -177,7 +186,7 @@
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-08-10 00:00:00.000000",
+ "modified": "2026-11-27 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Asset Enterprise",
  "name": "Scrap Transaction",

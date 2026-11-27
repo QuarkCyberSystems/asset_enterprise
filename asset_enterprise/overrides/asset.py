@@ -613,8 +613,15 @@ class EnterpriseAsset(Asset):
 					self.asset_category, self.company
 				)
 			)
+		# IFRS 16 (lease spec §11.2): a right-of-use asset is booked as
+		# acquired from the lease's clearing account, on the commencement
+		# date (its purchase date), carrying the lease's dimensions
+		rou_clearing = self.get("right_of_use_clearing_account")
 		# Throws VR-001-style when unconfigured (TC-002).
-		suspense = get_enterprise_account("asset_suspense_account", self.company, self.asset_category)
+		suspense = rou_clearing or get_enterprise_account("asset_suspense_account", self.company, self.asset_category)
+		from asset_enterprise.gl_attribution import dimension_fields
+
+		rou_dims = {f: self.get(f) for f in dimension_fields("Journal Entry Account") if rou_clearing and self.get(f)}
 
 		accounts = [
 			{
@@ -642,6 +649,7 @@ class EnterpriseAsset(Asset):
 					"cost_center": self.get("cost_center"),
 					"reference_type": "Asset",
 					"reference_name": self.name,
+					**rou_dims,
 				}
 			)
 
@@ -656,8 +664,10 @@ class EnterpriseAsset(Asset):
 				# Opening Entry (GAP-037, found by E-28).
 				"is_opening": "No" if is_control_category(self.asset_category) else "Yes",
 				"company": self.company,
-				"posting_date": self.get("available_for_use_date") or frappe.utils.nowdate(),
-				"user_remark": _("Existing-Asset Opening for {0} (GAP-001)").format(self.name),
+				"posting_date": (self.get("purchase_date") if rou_clearing else None)
+				or self.get("available_for_use_date") or frappe.utils.nowdate(),
+				"user_remark": _("Right-of-use recognition of {0} from {1}").format(self.name, self.get("raised_by_document"))
+				if rou_clearing else _("Existing-Asset Opening for {0} (GAP-001)").format(self.name),
 				"accounts": accounts,
 			}
 		)

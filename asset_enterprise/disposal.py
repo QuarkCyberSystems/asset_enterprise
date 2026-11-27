@@ -337,7 +337,8 @@ def _post_disposal_je(
 	)
 	loss_account = get_disposal_account(
 		asset.company, scrapping_type=scrapping_type, asset_category=asset.asset_category
-	)
+	) if not _rou_disposal(asset) else _rou_disposal(asset)[0]
+	rou_dims = (_rou_disposal(asset) or (None, None, {}))[2]
 	# An explicit cost centre wins: the Scrapping Type may allow the
 	# transaction to redirect the charge (client, 20/08).
 	#
@@ -373,6 +374,7 @@ def _post_disposal_je(
 				"cost_center": cost_center,
 				"reference_type": "Asset",
 				"reference_name": asset.name,
+				**rou_dims,
 			}
 		)
 	accounts.append(
@@ -399,6 +401,19 @@ def _post_disposal_je(
 	je.flags.ignore_permissions = True
 	je.submit()
 	return je.name
+
+
+def _rou_disposal(asset):
+	"""IFRS 16: a right-of-use asset leaves the books against its lease's
+	clearing account (account, cost centre, dimensions), while the
+	RIGHT_OF_USE receiver submits its Scrap Transaction."""
+	from asset_enterprise.right_of_use import disposal_override
+
+	override = disposal_override(asset.name)
+	if not override:
+		return None
+	account, _centre, dims = override
+	return account, _centre, dims
 
 
 def _freeze_schedule(asset_name, as_of_date, reason):

@@ -346,6 +346,7 @@ def capability_uses():
 
 def get_registration():
 	from asset_enterprise.allocation_handover import AssetReceiver
+	from asset_enterprise.right_of_use import RightOfUseReceiver
 
 	try:
 		return Registration(
@@ -356,7 +357,7 @@ def get_registration():
 			requires=REQUIRES,
 			platform_contract=PLATFORM_CONTRACT,
 			capability_uses=capability_uses(),
-			handover_receivers=(AssetReceiver(),),
+			handover_receivers=(AssetReceiver(), RightOfUseReceiver()),
 		)
 	except TypeError as exc:
 		# a platform before Build 0.2 step 4 has no capability_uses (before

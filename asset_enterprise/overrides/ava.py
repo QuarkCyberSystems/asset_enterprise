@@ -46,11 +46,14 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 		# account from the account-resolution chain by transaction type;
 		# the user can still override.
 		if self._enterprise():
-			from asset_enterprise import allocation_handover
+			from asset_enterprise import allocation_handover, right_of_use
 
 			# GAP-030 (GA-0002-02): the account, cost centre and amount of a
 			# Cost Allocation Handover are the positions it takes
 			allocation_handover.validate(self)
+			# IFRS 16 (v1.3 §8.6): a Lease Remeasurement is raised by a lease
+			# on a right-of-use asset, against the lease's clearing account
+			right_of_use.validate_remeasurement(self)
 			self._refuse_manual_invoice_adjustment()
 			self._refuse_manual_project_settlement()
 			self._refuse_forbidden_without_depreciation()
@@ -299,6 +302,8 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			and (
 				flt(self.get("adjusted_life_months") or 0)
 				or flt(self.get("adjusted_life_days") or 0)
+				# v1.3 §8.6 point 7: a reset with no repricing posts only the reset entry
+				or flt(self.get("accumulated_depreciation_reset") or 0)
 			)
 		)
 		if self._enterprise():
@@ -340,6 +345,10 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 				"Asset Value Adjustment", self.reversal_of_ava,
 				"reversed_by_ava", self.name, update_modified=False,
 			)
+			if self.get("transaction_type") == "Lease Remeasurement":
+				from asset_enterprise import right_of_use
+
+				right_of_use.mirror_reset(self)
 			# A reversed life adjustment must swing the horizon back too.
 			if flt(self.get("adjusted_life_months") or 0) or flt(self.get("adjusted_life_days") or 0):
 				self._apply_life_adjustment(
@@ -357,6 +366,11 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			return
 
 		category, hav_delta, life_delta = self._classify()
+		if self.get("transaction_type") == "Lease Remeasurement":
+			from asset_enterprise import right_of_use
+
+			# LM-AD-13: the fresh cost base closes accumulated depreciation into cost (its own treatment)
+			right_of_use.post_reset(self)
 		tcc.apply(
 			source_doc=self,
 			category=category,
@@ -364,6 +378,7 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			asset=self.asset,
 			posting_date=self.date,
 			amount=abs(flt(self.difference_amount))
+			or abs(flt(self.get("accumulated_depreciation_reset") or 0))
 			or abs(flt(self.get("adjusted_life_months") or 0))
 			or abs(flt(self.get("adjusted_life_days") or 0)),
 			hav_delta=hav_delta,
@@ -462,6 +477,10 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			return "Revaluation", diff, 0
 		if ttype in ("Invoice Adjustment", "Project Settlement", "Cost Allocation Handover"):
 			return "Addition", diff, 0
+		if ttype == "Lease Remeasurement":
+			# v1.3 §8.6: the value moves against the lease; the end of the
+			# right of use may move with it (life fields optional)
+			return "Remeasurement", diff, life
 		if ttype == "Value + Life Adjustment":
 			# §3.4 multi-treatment collapses into one FT carrying both deltas.
 			category = "Revaluation" if diff > 0 else "Impairment"
@@ -509,6 +528,9 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 				"difference_account": self.get("difference_account"),
 				"cost_center": self.get("cost_center"),
 				"reversal_of_ava": self.name,
+				"reset_accumulated_depreciation": self.get("reset_accumulated_depreciation"),
+				"accumulated_depreciation_reset": -flt(self.get("accumulated_depreciation_reset") or 0) or None,
+				"raised_by_document": self.get("raised_by_document"),
 			}
 		)
 		reversal.flags.ignore_links = True
@@ -526,7 +548,7 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 
 # AVA types raised by another flow, never typed by hand (the two refusals
 # above); a category's value-adjustment rule does not apply to them
-SYSTEM_RAISED_TYPES = ("Invoice Adjustment", "Project Settlement")
+SYSTEM_RAISED_TYPES = ("Invoice Adjustment", "Project Settlement", "Lease Remeasurement")
 # the types that change the useful life (§3.4)
 LIFE_TYPES = ("Useful Life Adjustment", "Value + Life Adjustment")
 
