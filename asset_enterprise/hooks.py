@@ -162,11 +162,13 @@ doc_events = {
 
 # Upgrade guard (build plan §2.3 / §6): every bench migrate re-verifies
 # that erpnext still exposes our override targets with compatible
-# signatures. A bench update that moves a target fails the migrate
-# loudly instead of silently dropping our behavior.
+# signatures, and that the right-of-use schema is in place (v1.3 §8.6). A
+# bench update that moves a target fails the migrate loudly instead of
+# silently dropping our behavior. The guard runs after this app's sync, so
+# the first migrate of a release that adds a field checks it once created.
 after_migrate = [
-	"asset_enterprise.overrides.patches.verify_patch_targets",
 	"asset_enterprise.setup.install.after_migrate",
+	"asset_enterprise.overrides.patches.verify_patch_targets",
 ]
 
 after_install = "asset_enterprise.setup.install.after_install"

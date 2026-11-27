@@ -134,6 +134,39 @@ CLASS_OVERRIDE_TARGETS = [
 		"asset_enterprise.overrides.asset.EnterpriseAsset"),
 ]
 
+# Right-of-use schema (lease spec §11.2, GA-0008-01 v1.3 §8.6 "Verification
+# at migrate"): the Lease Remeasurement AVA type, its accumulated-depreciation
+# reset, the right-of-use category flag and the fields the RIGHT_OF_USE
+# receiver stamps, asserted beside the AVA override targets so an upgrade
+# that renames one fails loudly. (doctype, fieldname, fieldtype, option the
+# field must offer or None.) Checked after this app's after_migrate sync
+# has created them (hooks.after_migrate order).
+SCHEMA_TARGETS = [
+	("Asset Value Adjustment", "transaction_type", "Select", "Lease Remeasurement"),
+	("Asset Value Adjustment", "reset_accumulated_depreciation", "Check", None),
+	("Asset Value Adjustment", "accumulated_depreciation_reset", "Currency", None),
+	("Asset Value Adjustment", "raised_by_document", "Data", None),
+	("Asset Value Adjustment", "reversal_of_ava", "Link", None),
+	("Asset Category", "is_right_of_use", "Check", None),
+	("Asset", "raised_by_document", "Data", None),
+	("Asset", "right_of_use_clearing_account", "Link", None),
+	("Scrap Transaction", "raised_by_document", "Data", None),
+]
+
+# Masters the right-of-use treatments post under: (doctype, name).
+MASTER_TARGETS = [
+	("Transaction Category", "Remeasurement"),
+	("Scrapping Type", "Right-of-use Derecognition"),
+]
+
+# In-code registries the type must stay in: (module, attribute, member) -
+# the Remeasurement category handler and the system-raised AVA types (a
+# Lease Remeasurement is never keyed by hand).
+CODE_TARGETS = [
+	("asset_enterprise.tcc", "CATEGORIES", "Remeasurement"),
+	("asset_enterprise.overrides.ava", "SYSTEM_RAISED_TYPES", "Lease Remeasurement"),
+]
+
 # (attr, original callable, wrapper callable) — filled by _rebind().
 _WRAPPED = []
 
@@ -193,7 +226,9 @@ def _carry_control_assets_at_zero(columns, data):
 
 def verify_patch_targets():
 	"""Assert every override target still exists post bench-update, AND
-	that nothing anywhere still reaches the unwrapped original.
+	that nothing anywhere still reaches the unwrapped original, AND that
+	the right-of-use schema (SCHEMA_TARGETS, MASTER_TARGETS, CODE_TARGETS)
+	is in place.
 
 	Called from app boot (hooks: extend_bootinfo is too late for workers,
 	so we invoke from __init__ import side-effect guarded by frappe init).
@@ -247,6 +282,7 @@ def verify_patch_targets():
 			problems.append(f"not wrapped: {module_path}.{clsname}.{attr} is still core's method")
 
 	problems.extend(_class_override_problems())
+	problems.extend(_schema_problems())
 
 	# Existing-and-wrapped at the DEFINING module is not enough: a module
 	# that did `from x import y` before we patched keeps calling core.
@@ -260,6 +296,38 @@ def verify_patch_targets():
 			"asset_enterprise: erpnext upgrade moved override targets:\n- " + "\n- ".join(problems)
 		)
 	return True
+
+
+def _schema_problems():
+	"""SCHEMA_TARGETS, MASTER_TARGETS and CODE_TARGETS: the fields, options
+	and masters the right-of-use receiver writes are on the site, so an
+	upgrade that renames or drops one (or a property setter that narrows the
+	type's options) fails the migrate instead of the first lease posting."""
+	problems = []
+	metas = {}
+	for doctype, fieldname, fieldtype, option in SCHEMA_TARGETS:
+		if doctype not in metas:
+			metas[doctype] = frappe.get_meta(doctype, cached=False)
+		field = metas[doctype].get_field(fieldname)
+		if field is None:
+			problems.append(f"field missing: {doctype}.{fieldname}")
+			continue
+		if field.fieldtype != fieldtype:
+			problems.append(f"field changed: {doctype}.{fieldname} is {field.fieldtype}, expected {fieldtype}")
+		if option and option not in (field.options or "").split("\n"):
+			problems.append(f"option missing: {doctype}.{fieldname} does not offer {option!r}")
+	for doctype, name in MASTER_TARGETS:
+		if not frappe.db.exists(doctype, name):
+			problems.append(f"master missing: {doctype} {name!r}")
+	for module_path, attr, member in CODE_TARGETS:
+		try:
+			values = getattr(frappe.get_module(module_path), attr, ())
+		except ImportError:
+			problems.append(f"module missing: {module_path}")
+			continue
+		if member not in values:
+			problems.append(f"constant changed: {module_path}.{attr} lacks {member!r}")
+	return problems
 
 
 def _class_override_problems():
