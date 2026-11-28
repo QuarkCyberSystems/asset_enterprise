@@ -166,12 +166,13 @@ def _raise_adjustment(company, line, posting_date, reference):
 
 
 def _depreciate_to(asset_name, on, what):
-	"""Lease v1.3 §8.6 (E9, E13) and LDR-27: a lease remeasures on its
+	"""Lease v1.3 §8.6 (E9, E13), LDR-27 and LDR-31: a lease remeasures on its
 	effective date, so the right-of-use asset is depreciated to that date
 	first - the carrying amount, the reset accumulated depreciation and the
 	new daily rate are those of the date, not of the last posted month end -
-	and its schedule is rebuilt to its life afterwards. Nothing to do when the
-	depreciation already reaches the date. Owned assets keep VR-043."""
+	and its schedule is rebuilt to its life afterwards. Earlier periods must
+	be posted already (VR-043): only the effective date's own period is
+	charged here. Nothing to do when the depreciation already reaches the date."""
 	from erpnext.assets.doctype.asset.depreciation import depreciate_asset
 
 	from asset_enterprise.depreciation import last_posted_schedule_date, schedule_horizon_from_life, supersede_and_regenerate
@@ -179,6 +180,11 @@ def _depreciate_to(asset_name, on, what):
 	doc = frappe.get_doc("Asset", asset_name)
 	if not doc.calculate_depreciation:
 		return
+	# LDR-31: earlier periods are posted first (VR-043), as for the partial scrap; only the days of the
+	# effective date's own period are depreciated here
+	from asset_enterprise.depreciation import assert_depreciation_current
+
+	assert_depreciation_current(asset_name, on, what)
 	last = last_posted_schedule_date(asset_name)
 	if last and getdate(last) >= on:
 		return
@@ -375,12 +381,11 @@ def _reverse_asset(asset, on_date=None):
 def _restore(scrap):
 	from asset_enterprise import restore
 
+	same_period = restore.in_same_period_window(scrap.asset, scrap.transaction_date)
 	if scrap.scrap_type == "Full Scrap":
-		try:
+		if same_period:
 			return restore.restore_asset(scrap.asset)
-		except frappe.ValidationError:
-			frappe.clear_last_message()
-			return restore.cross_period_restore(scrap.asset, restore_date=restore._reversal_on())
+		return restore.cross_period_restore(scrap.asset, restore_date=restore._reversal_on())
 	# the scrap's own treatment: under its journal (a scrap posted before
 	# events) or under the Scrap Transaction itself (R5-3)
 	filters = {"asset": scrap.asset, "status": "Posted", "transaction_category": "Disposal"}
@@ -389,8 +394,4 @@ def _restore(scrap):
 	ft = frappe.db.get_value("Financial Treatment", filters, "name")
 	if not ft:
 		frappe.throw(_("{0} has no posted treatment to restore.").format(scrap.name))
-	try:
-		return restore.restore_partial_scrap(scrap.asset, ft)
-	except frappe.ValidationError:
-		frappe.clear_last_message()
-		return restore.restore_partial_scrap(scrap.asset, ft, cross_period=1)
+	return restore.restore_partial_scrap(scrap.asset, ft, cross_period=0 if same_period else 1)

@@ -452,11 +452,30 @@ def create_replacement_asset(source_asset):
 	return replacement.name
 
 
+def in_same_period_window(asset_name, disposal_date):
+	"""VR-033 as a question: is a disposal on `disposal_date` still inside
+	the same-period restore window - the reversal's own month (today, or the
+	receiver's reversal date) and no depreciation posted since? A caller that
+	chooses the route asks this, rather than catching the gate's refusal (CE r2 S2-8)."""
+	disposal_date = getdate(disposal_date)
+	on = _reversal_on()
+	if not get_first_day(on) <= disposal_date <= get_last_day(on):
+		return False
+	return not frappe.db.sql(
+		"""select count(*) from `tabDepreciation Schedule` ds
+		join `tabAsset Depreciation Schedule` ads on ds.parent = ads.name
+		join `tabJournal Entry` je on je.name = ds.journal_entry
+		where ads.asset = %s and ads.docstatus = 1 and ifnull(ds.journal_entry, '') != '' and je.posting_date > %s""",
+		(asset_name, disposal_date),
+	)[0][0]
+
+
 def _same_period_gate(asset, disposal_date, partial=False):
 	"""VR-033: same calendar month (EOM period model) + zero depreciation
-	posted since the disposal."""
+	posted since the disposal. "Today" is the reversal's own date: the
+	receiver's, while it reverses a lease's document (LDR-26), else today."""
 	disposal_date = getdate(disposal_date)
-	today = getdate(nowdate())
+	today = _reversal_on()
 	in_period = get_first_day(today) <= disposal_date <= get_last_day(today)
 
 	posted_since = frappe.db.sql(

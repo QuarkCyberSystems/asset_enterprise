@@ -65,7 +65,7 @@ class ScrapTransaction(Document):
 		self.company = self.company or asset.company
 		self.disposal_account = get_disposal_account(
 			asset.company,
-			scrapping_type=self.scrapping_type,
+			scrapping_type=self._posting_type(),
 			asset_category=asset.asset_category,
 		)
 		self.allow_cost_center_override = frappe.db.get_value(
@@ -107,6 +107,13 @@ class ScrapTransaction(Document):
 		if not flt(self.scrap_value) and not flt(self.percentage):
 			self.scrap_value = flt(row.net_book_value_at_merge)
 
+	def _posting_type(self):
+		"""The scrapping type the disposal posts with. A scrap asked for with no
+		type (core's Scrap Asset button) keeps posting as it did before it went
+		through a Scrap Transaction, on the company's default disposal account;
+		the type on the record is then only a label (CE r2 M2-7)."""
+		return None if self.flags.get("untyped_scrap") else self.scrapping_type
+
 	def on_submit(self):
 		if self.flags.get("auto_recorded"):
 			return  # posting already happened in the engine; this doc is the record
@@ -119,7 +126,7 @@ class ScrapTransaction(Document):
 			if self.scrap_type == "Full Scrap":
 				je = disposal.scrap_asset(
 					self.asset, scrap_date=self.transaction_date,
-					scrapping_type=self.scrapping_type,
+					scrapping_type=self._posting_type(),
 					cost_center=self.get("cost_center"),
 				)
 			else:
@@ -128,7 +135,7 @@ class ScrapTransaction(Document):
 					self.asset,
 					scrap_value=flt(self.scrap_value) or None,
 					percentage=flt(self.percentage) or None,
-					scrapping_type=self.scrapping_type,
+					scrapping_type=self._posting_type(),
 					scrap_date=self.transaction_date,
 					composite_component=self.get("composite_component"),
 					cost_center=self.get("cost_center"),

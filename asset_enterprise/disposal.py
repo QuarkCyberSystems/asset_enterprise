@@ -328,6 +328,14 @@ def partial_scrap_asset(
 	return je or scrap
 
 
+def _record_type():
+	"""The label a scrap with no scrapping type is recorded under: the oldest
+	type, never the right-of-use derecognition type a lease's scrap uses."""
+	from asset_enterprise.right_of_use import SCRAPPING_TYPE
+
+	return frappe.db.get_value("Scrapping Type", {"name": ("!=", SCRAPPING_TYPE)}, "name", order_by="creation asc")
+
+
 def _through_scrap_transaction(asset_name, scrap_type, scrapping_type, scrap_date, scrap_value=None, percentage=None,
 		composite_component=None, cost_center=None):
 	"""A scrap asked for outside a Scrap Transaction (the asset form, the
@@ -338,7 +346,7 @@ def _through_scrap_transaction(asset_name, scrap_type, scrapping_type, scrap_dat
 		"company": frappe.db.get_value("Asset", asset_name, "company"),
 		"transaction_date": getdate(scrap_date or today()),
 		"scrap_type": scrap_type,
-		"scrapping_type": scrapping_type or frappe.db.get_value("Scrapping Type", {}, "name"),
+		"scrapping_type": scrapping_type or _record_type(),
 		"mode": "By Value" if scrap_value else "By Percentage",
 		"scrap_value": flt(scrap_value) if scrap_value else None,
 		"percentage": flt(percentage) if percentage else None,
@@ -346,6 +354,7 @@ def _through_scrap_transaction(asset_name, scrap_type, scrapping_type, scrap_dat
 		"cost_center": cost_center,
 	})
 	doc.flags.ignore_permissions = True
+	doc.flags.untyped_scrap = not scrapping_type
 	doc.insert()
 	doc.submit()
 	return doc.name
@@ -374,7 +383,7 @@ def _record_scrap_transaction(
 			"company": frappe.db.get_value("Asset", asset_name, "company"),
 			"transaction_date": scrap_date,
 			"scrap_type": scrap_type,
-			"scrapping_type": scrapping_type or frappe.db.get_value("Scrapping Type", {}, "name"),
+			"scrapping_type": scrapping_type or _record_type(),
 			"mode": "By Value" if scrap_value else "By Percentage",
 			"scrap_value": flt(scrap_value) if scrap_value else None,
 			"percentage": flt(percentage) if percentage else None,

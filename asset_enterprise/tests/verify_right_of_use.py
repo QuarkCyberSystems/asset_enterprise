@@ -282,6 +282,7 @@ def _run():
 		no_reset_cases(fx, stub)
 		scrap_cases(fx, stub)
 		refusal_cases(fx, stub)
+		untyped_scrap_case(fx)
 
 
 def recognition_cases(fx, stub):
@@ -520,12 +521,43 @@ def refusal_cases(fx, stub):
 		object_name=asset, account=fx.pnl), contains="clearing account")
 	refused("r6 a remeasurement dated before posted depreciation is refused", lambda: lease.push("remeasurement", 1_000,
 		date(2026, 11, 30), object_name=asset), contains="posted")
+	# LDR-31 (CE r2 M2-3): a remeasurement with an earlier period unposted is refused, as the partial scrap is
+	late = Lease(stub, fx, "R6L")
+	behind = late.recognise(cost=1_000_000, commencement=date(2026, 1, 31), end=date(2030, 12, 31))[1]
+	post_depreciation(behind, date(2026, 11, 30))
+	refused("r6 a mid-month remeasurement with an earlier month unposted is refused (VR-043)",
+		lambda: late.push("remeasurement", 1_000, date(2027, 1, 15), object_name=behind), contains="")
+	check("r6 and nothing is posted on the remeasurement date",
+		not frappe.db.exists("Journal Entry Account", {"reference_name": behind, "docstatus": 1,
+			"parent": ("in", frappe.get_all("Journal Entry", filters={"posting_date": date(2027, 1, 15)}, pluck="name") or [""])}))
 	refused("r6 a right-of-use asset is not scrapped by hand", lambda: frappe.get_doc({"doctype": "Scrap Transaction",
 		"company": fx.company, "asset": asset, "transaction_date": date(2027, 1, 31), "scrap_type": "Full Scrap",
 		"scrapping_type": "Damage"}).insert(), contains="right-of-use")
 	refused("r6 recognition in a category that is not right-of-use is refused", lambda: lease.push("recognition", 1_000,
 		date(2026, 1, 31), item=ITEM, asset_category=_plain_category(fx), location=fx.location,
 		depreciation_end=date(2030, 12, 31)), contains="right-of-use")
+
+
+from asset_enterprise.right_of_use import SCRAPPING_TYPE  # noqa: E402
+
+
+def untyped_scrap_case(fx):
+	"""CE r2 M2-7: a scrap asked for with no scrapping type (core's Scrap Asset button) posts on the company's default
+	disposal account, as it did before scraps went through a Scrap Transaction - never on the right-of-use
+	derecognition type a lease's scrap uses."""
+	from asset_enterprise import disposal
+	from asset_enterprise.accounts import get_disposal_account
+	from asset_enterprise.setup.test_fixtures import make_test_asset, own_rows
+
+	owned = make_test_asset(fx.company, gross=10_000, submit=True)
+	frappe.db.set_value("Asset", owned.name, "purchase_receipt", None)
+	scrap = disposal.scrap_asset(owned.name)
+	st = frappe.get_doc("Scrap Transaction", scrap)
+	expected = get_disposal_account(fx.company, scrapping_type=None, asset_category=owned.asset_category)
+	check("r7 the untyped scrap is recorded under an ordinary type, not the right-of-use one",
+		st.scrapping_type != SCRAPPING_TYPE, st.scrapping_type)
+	accounts = {r.account for r in own_rows("Scrap Transaction", st.name, ("account", "debit")) if flt(r.debit)}
+	check("r7 it posts its loss on the company's default disposal account", expected in accounts, f"{accounts} vs {expected}")
 
 
 def _plain_category(fx):
