@@ -135,7 +135,10 @@ def _dims(row):
 def _amount(name, value, asset):
 	from finkernel import Amount
 
-	return Amount(name, Decimal(str(flt(value, 2))), against=("Asset", asset))
+	from asset_enterprise.rounding import fa_module_round
+
+	company = frappe.get_cached_value("Asset", asset, "company")
+	return Amount(name, Decimal(str(fa_module_round(flt(value), company))), against=("Asset", asset))
 
 
 def event_id(doctype, name, kind, part=None):

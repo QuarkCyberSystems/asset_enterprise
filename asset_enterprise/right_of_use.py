@@ -32,6 +32,8 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, add_months, date_diff, flt, get_last_day, getdate
 
+from asset_enterprise.rounding import fa_module_round
+
 RECEIVER_TYPE = "RIGHT_OF_USE"
 TYPE = "Lease Remeasurement"
 SCRAPPING_TYPE = "Right-of-use Derecognition"
@@ -147,7 +149,7 @@ def _raise_adjustment(company, line, posting_date, reference):
 		"difference_account": line.account,
 		"cost_center": line.cost_center,
 		"current_asset_value": current,
-		"new_asset_value": flt(current + flt(line.amount), 2),
+		"new_asset_value": fa_module_round(current + flt(line.amount), company),
 		"reset_accumulated_depreciation": 1 if ctx.get("fresh_cost_base") else 0,
 		RAISED_BY_FIELD: f"{reference[0]} {reference[1]}",
 	})
@@ -246,7 +248,8 @@ def validate_remeasurement(ava):
 def accumulated_on(asset, on):
 	from asset_enterprise.asset_values import recalculate_asset_values
 
-	return flt(recalculate_asset_values(asset, save=False).get("accumulated_depreciation_value"), 2)
+	return fa_module_round(flt(recalculate_asset_values(asset, save=False).get("accumulated_depreciation_value")),
+		frappe.get_cached_value("Asset", asset, "company"))
 
 
 # ---------------------------------------------------------------- derecognition
