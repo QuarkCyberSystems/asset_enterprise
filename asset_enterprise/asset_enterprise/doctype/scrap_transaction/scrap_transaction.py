@@ -111,7 +111,7 @@ class ScrapTransaction(Document):
 		"""The scrapping type the disposal posts with. A scrap asked for with no
 		type (core's Scrap Asset button) keeps posting as it did before it went
 		through a Scrap Transaction, on the company's default disposal account;
-		the type on the record is then only a label (CE r2 M2-7)."""
+		the type on the record is then only a label."""
 		return None if self.flags.get("untyped_scrap") else self.scrapping_type
 
 	def on_submit(self):

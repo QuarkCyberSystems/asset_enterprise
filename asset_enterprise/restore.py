@@ -456,7 +456,7 @@ def in_same_period_window(asset_name, disposal_date):
 	"""VR-033 as a question: is a disposal on `disposal_date` still inside
 	the same-period restore window - the reversal's own month (today, or the
 	receiver's reversal date) and no depreciation posted since? A caller that
-	chooses the route asks this, rather than catching the gate's refusal (CE r2 S2-8)."""
+	chooses the route asks this, rather than catching the gate's refusal."""
 	disposal_date = getdate(disposal_date)
 	on = _reversal_on()
 	if not get_first_day(on) <= disposal_date <= get_last_day(on):
