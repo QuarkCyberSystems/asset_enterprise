@@ -1059,9 +1059,15 @@ def rows_with_catch_up(asset_name, posted, unposted, catch_from, as_of_date, nbv
 		)
 		for r in unposted
 	]
+	# Priced into a scratch basis: on a None return the caller lays out the
+	# prospective spread instead, and the generation must be stamped with
+	# what THAT layout priced from, not with this attempt (an impairment
+	# dated on a posted day was stamped 732 days from the event while its
+	# rows ran 731 days from the next period).
+	trial = {}
 	rows = build_rows_replaying_value_changes(
 		asset_name, synthetic, fa_module_round(nbv_base + booked, company), prev,
-		add_days(getdate(catch_from), -1), end_of_life, company, basis_out=basis_out,
+		add_days(getdate(catch_from), -1), end_of_life, company, basis_out=trial,
 	)
 	if not rows:
 		return None
@@ -1070,6 +1076,8 @@ def rows_with_catch_up(asset_name, posted, unposted, catch_from, as_of_date, nbv
 	catch_up = fa_module_round(sum(flt(r["amount"]) for r in repriced) - booked, company)
 	if not future or catch_up < 0:
 		return None
+	if basis_out is not None:
+		basis_out.update(trial)
 	for r in future:
 		r["catch_up_amount"], r["catch_up_from"], r["catch_up_to"] = 0.0, None, None
 	if catch_up:
