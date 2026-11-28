@@ -252,28 +252,21 @@ def register_asset_accounting_dimension():
 	column absent EVERY GL posting on the site dies with
 	"Unknown column 'asset' in 'SELECT'".
 
-	Calling the framework's own builder synchronously — as
-	project_accounting does for its four dimensions — closes that window,
-	and re-running it on each migrate both repairs sites already in the
-	broken state and picks up any doctype ERPNext later adds to the
-	dimension framework. The builder skips every doctype that already
-	carries the field, so the repeat run is a no-op."""
-	from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import (
-		make_dimension_in_accounting_doctypes,
-	)
+	The registration is the platform's one helper
+	(`qcs_platform.core.fields.register_dimension`, cross-app S-3): it
+	calls the framework's own builder synchronously and inserts the row
+	without `on_update`, so nothing is enqueued and no worker races the
+	installer on tabCustom Field (MariaDB 1020). Re-run on each migrate it
+	both repairs sites already in the broken state and picks up any doctype
+	ERPNext later adds to the dimension framework; the builder skips every
+	doctype that already carries the field, so the repeat run is a no-op."""
+	from qcs_platform.core.fields import register_dimension
 
 	try:
-		name = frappe.db.get_value("Accounting Dimension", {"document_type": "Asset"})
-		if name:
-			dim = frappe.get_doc("Accounting Dimension", name)
-		else:
-			dim = frappe.get_doc(
-				{"doctype": "Accounting Dimension", "document_type": "Asset"}
-			)
-			dim.flags.ignore_permissions = True
-			dim.insert()
+		new = not frappe.db.exists("Accounting Dimension", {"document_type": "Asset"})
+		register_dimension("Asset")
+		if new:
 			print("asset_enterprise: registered 'Asset' as Accounting Dimension (GAP-023)")
-		make_dimension_in_accounting_doctypes(doc=dim)
 		frappe.db.commit()
 	except Exception:
 		# Everything else in this module can fail quietly and leave a
