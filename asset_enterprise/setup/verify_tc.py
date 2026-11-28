@@ -25,7 +25,17 @@ Run:  bench --site <site> execute asset_enterprise.setup.verify_tc.run
 import traceback
 
 import frappe
-from frappe.utils import add_days, add_months, flt, get_first_day, get_last_day, getdate, nowdate
+from frappe.utils import (
+	add_days,
+	add_months,
+	cint,
+	date_diff,
+	flt,
+	get_first_day,
+	get_last_day,
+	getdate,
+	nowdate,
+)
 
 CHECKS = []
 
@@ -1076,49 +1086,87 @@ def tc014():
 
 
 # =============================================================== TC-015
+# CH-12 as amended 2026-09-01 (Vivek; trace R021) prices the daily rate
+# on the ACTUAL calendar days held, so a life spanning 29/02/2020 has
+# 1,826 days where the test case (the client's FA_Dep_Simulation, a
+# 365-day year) counts 1,825. TC-015/016/017 therefore assert the
+# amended figures and report DEVIATION with the document's figure beside
+# them; finance confirmation of the amendment is still pending.
+CH12_NOTE = "CH-12 as amended 2026-09-01: actual-day denominator (trace R021)"
+
+
+def _life_days(start, end):
+	return date_diff(getdate(end), getdate(start)) + 1
+
+
+def _stamp(sched):
+	return frappe.db.get_value(
+		"Asset Depreciation Schedule", sched,
+		["repriced_from", "basis_depreciable_base", "basis_remaining_days", "basis_daily_rate"],
+		as_dict=True,
+	)
+
+
 @tc("TC-015", "Daily-Rate Depreciation — No Adjustment")
 def tc015():
-	_ensure_fiscal_years(2017, 2022)
-	"""10,000,000 over 1,825 days from 01/01/2017; check rows 1, 2, 13
+	"""10,000,000 over five years from 01/01/2017; check rows 1, 2, 13
 	and the NBV after 12 posted months."""
+	_ensure_fiscal_years(2017, 2022)
 	company = _company()
 	cat = _category(company, "TC IT Equipment", suspense=_plain(company, "Liability"))
 	asset = _depreciating_asset(
 		company, cat, "TC-015 Daily Rate", 10_000_000, "2017-01-31", 60, "2017-01-01"
 	)
 	_sched, rows = _rows(asset.name)
-	rate = flt(10_000_000 / 1825.0, 6)
-	jan17 = rows[0]
-	feb17 = rows[1]
-	jan18 = rows[12]
-	first_year = sum(flt(r.depreciation_amount) for r in rows[:12])
-	rows_ok = (
-		flt(jan17.depreciation_amount, 2) == flt(31 * rate, 2)
-		and flt(feb17.depreciation_amount, 2) == flt(28 * rate, 2)
-		and flt(jan18.depreciation_amount, 2) == flt(31 * rate, 2)
+	jan17, feb17, jan18 = rows[0], rows[1], rows[12]
+	got = (
+		flt(jan17.depreciation_amount, 2), flt(feb17.depreciation_amount, 2),
+		flt(jan18.depreciation_amount, 2),
+		flt(10_000_000 - sum(flt(r.depreciation_amount) for r in rows[:12]), 2),
 	)
-	nbv_after_year = flt(10_000_000 - first_year, 2)
-	ok = rows_ok and nbv_after_year == 8_000_000.00
-	if rows_ok and not ok and abs(nbv_after_year - 8_000_000.00) < 1:
+
+	def expected(days):
+		rate = 10_000_000 / days
+		first_year = sum(flt(cint(r.days_in_period) * rate, 2) for r in rows[:12])
+		return rate, (flt(31 * rate, 2), flt(28 * rate, 2), flt(31 * rate, 2),
+		              flt(10_000_000 - first_year, 2))
+
+	doc_rate, doc = expected(1825)  # the document: 5,479.452055/day, NBV 8,000,000
+	live_days = _life_days("2017-01-01", "2021-12-31")
+	live_rate, live = expected(live_days)
+	shown = (
+		f"rate {flt(jan17.daily_rate, 6)}; Jan17 {got[0]:,.2f}; Feb17 {got[1]:,.2f}; "
+		f"Jan18 {got[2]:,.2f}; NBV after 12 rows {got[3]:,.2f}"
+	)
+	if got[:3] == doc[:3]:
+		if got[3] == 8_000_000.00:
+			return "PASS", shown
 		return (
 			"DOC",
-			f"rows exact ({flt(jan17.depreciation_amount):,.2f} / "
-			f"{flt(feb17.depreciation_amount):,.2f} / {flt(jan18.depreciation_amount):,.2f}) but NBV "
-			f"after 12 rows is {nbv_after_year:,.2f}, not the stated 8,000,000.00 — per-row rounding "
-			f"drift, which §4.10.3 absorbs in the FINAL row only. The test case's figure assumes "
-			f"unrounded rows; the engine follows §4.10",
+			f"{shown} — rows exact but NBV is not the stated 8,000,000.00: per-row rounding "
+			f"drift, which §4.10.3 absorbs in the FINAL row only",
+		)
+	if got == live and abs(flt(jan17.daily_rate) - live_rate) < 1e-6:
+		return (
+			"DEVIATION",
+			f"{shown} = 10,000,000 / {live_days} days ({CH12_NOTE}); the document prices "
+			f"{doc_rate:.6f}/day over 1,825 days: Jan17 {doc[0]:,.2f}, Feb17 {doc[1]:,.2f}, NBV 8,000,000.00",
 		)
 	return (
-		("PASS" if ok else "FAIL"),
-		f"rate {flt(jan17.daily_rate, 6)} (want {rate}); Jan17 {flt(jan17.depreciation_amount):,.2f}; "
-		f"Feb17 {flt(feb17.depreciation_amount):,.2f}; Jan18 {flt(jan18.depreciation_amount):,.2f}; "
-		f"NBV after 12 rows {flt(10_000_000 - first_year):,.2f} (want 8,000,000.00)",
+		"FAIL",
+		f"{shown}; want {live_rate:.6f}/day ({live_days} days): {live[0]:,.2f} / {live[1]:,.2f} / "
+		f"{live[2]:,.2f}, NBV {live[3]:,.2f}",
 	)
 
 
 # =============================================================== TC-016
 @tc("TC-016", "Upward Adjustment Mid-Life — Prospective Recalc")
 def tc016():
+	"""+1,000,000 revaluation dated 31/12/2017, December already posted.
+	R048 (§4.11): the event day is at the new rate. FA-014: a posted day
+	is never rewritten, so 31/12's difference is carried on January.
+	CH-12: the new rate spreads over the actual days from 31/12/2017 to
+	the end of life, 1,462."""
 	_ensure_fiscal_years(2017, 2022)
 	company = _company()
 	cat = _category(company, "TC IT Equipment", suspense=_plain(company, "Liability"))
@@ -1128,6 +1176,8 @@ def tc016():
 	_post_through(asset.name, "2017-12-31")
 	sched_before, rows_before = _rows(asset.name)
 	posted_before = [(str(r.schedule_date), flt(r.depreciation_amount)) for r in rows_before if r.journal_entry]
+	nbv_end_2017 = flt(10_000_000 - sum(flt(r.depreciation_amount) for r in rows_before if r.journal_entry), 2)
+	dec17 = next(r for r in rows_before if str(r.schedule_date) == "2017-12-31")
 
 	ava = frappe.get_doc(
 		{
@@ -1147,28 +1197,56 @@ def tc016():
 
 	sched_after, rows_after = _rows(asset.name)
 	future = [r for r in rows_after if getdate(r.schedule_date) > getdate("2017-12-31")]
-	jan18 = future[0]
-	feb18 = future[1]
-	rate = flt(9_000_000 / 1460.0, 6)
+	jan18, feb18 = future[0], future[1]
 	old_status = frappe.db.get_value("Asset Depreciation Schedule", sched_before, "status")
 	posted_after = [(str(r.schedule_date), flt(r.depreciation_amount)) for r in rows_after if r.journal_entry]
-	ok = (
-		flt(jan18.depreciation_amount, 2) == flt(31 * rate, 2)
-		and flt(feb18.depreciation_amount, 2) == flt(28 * rate, 2)
-		and old_status == "Superseded"
-		and posted_before == posted_after
+	history_ok = old_status == "Superseded" and posted_before == posted_after
+	got = (flt(jan18.depreciation_amount, 2), flt(feb18.depreciation_amount, 2))
+
+	doc_rate = 9_000_000 / 1460.0  # the document: 6,164.383562/day from 01/01/2018
+	doc = (flt(31 * doc_rate, 2), flt(28 * doc_rate, 2))
+	# What December booked for its last day, which the event re-prices.
+	dec31_booked = flt(flt(dec17.depreciation_amount) - flt(30 * flt(dec17.daily_rate), 2), 2)
+	days = _life_days("2017-12-31", "2021-12-31")
+	base = flt(nbv_end_2017 + 1_000_000 + dec31_booked, 2)
+	rate = base / days
+	catch_up = flt(flt(rate, 2) - dec31_booked, 2)
+	live = (flt(flt(31 * rate, 2) + catch_up, 2), flt(28 * rate, 2))
+	stamp = _stamp(sched_after)
+	stamp_ok = (
+		str(stamp.repriced_from) == "2017-12-31"
+		and cint(stamp.basis_remaining_days) == days
+		and abs(flt(stamp.basis_daily_rate) - rate) < 1e-6
+		and abs(flt(jan18.daily_rate) - rate) < 1e-6
 	)
+	shown = (
+		f"new rate {flt(feb18.daily_rate, 6)}; Jan18 {got[0]:,.2f}; Feb18 {got[1]:,.2f}; "
+		f"old schedule {old_status}; posted rows unchanged={posted_before == posted_after}"
+	)
+	if history_ok and got == doc:
+		return "PASS", shown
+	if history_ok and got == live and stamp_ok:
+		return (
+			"DEVIATION",
+			f"{shown} = ({nbv_end_2017:,.2f} + 1,000,000 + 31/12 booked {dec31_booked:,.2f}) / {days} days "
+			f"from 31/12/2017, Jan18 carrying 31/12's catch-up {catch_up:,.2f} (R048 event day, FA-014, "
+			f"{CH12_NOTE}); the document prices {doc_rate:.6f}/day from 01/01/2018 on NBV 8,000,000: "
+			f"Jan18 {doc[0]:,.2f}, Feb18 {doc[1]:,.2f}",
+		)
 	return (
-		("PASS" if ok else "FAIL"),
-		f"new rate {flt(jan18.daily_rate, 6)} (want {rate}); Jan18 {flt(jan18.depreciation_amount):,.2f} "
-		f"(want {31 * rate:,.2f}); Feb18 {flt(feb18.depreciation_amount):,.2f} (want {28 * rate:,.2f}); "
-		f"old schedule {old_status}; posted rows unchanged={posted_before == posted_after}",
+		"FAIL",
+		f"{shown}; want {rate:.6f}/day over {days} days: Jan18 {live[0]:,.2f}, Feb18 {live[1]:,.2f}; "
+		f"stamp {dict(stamp)} agrees={stamp_ok}",
 	)
 
 
 # =============================================================== TC-017
 @tc("TC-017", "Impairment Mid-Life — Prospective Recalc")
 def tc017():
+	"""TC-016's asset, posted through 2019, then a 1,000,000 impairment
+	dated 31/12/2019. A downward event inside a posted period keeps the
+	prospective spread from the next period (FA-014: posted days are not
+	clawed back), over the actual days left, 731 (CH-12)."""
 	_ensure_fiscal_years(2017, 2022)
 	company = _company()
 	cat = _category(company, "TC IT Equipment", suspense=_plain(company, "Liability"))
@@ -1212,16 +1290,42 @@ def tc017():
 	ava2.insert()
 	ava2.submit()
 
-	_sched, rows = _rows(asset.name)
+	sched, rows = _rows(asset.name)
 	future = [r for r in rows if getdate(r.schedule_date) > getdate("2019-12-31")]
 	jan20 = future[0]
-	rate = flt((nbv_at_36 - 1_000_000) / 730.0, 6)
-	ok = flt(jan20.depreciation_amount, 2) == flt(31 * rate, 2)
+	got = flt(jan20.depreciation_amount, 2)
+	base = flt(nbv_at_36 - 1_000_000, 2)
+	doc = 148_630.14  # the document: 3,500,000 / 730 days
+	days = _life_days("2020-01-01", "2021-12-31")
+	rate = base / days
+	live = flt(31 * rate, 2)
+	stamp = _stamp(sched)
+	# the generation's own stamp must describe the rows it carries:
+	# rate x remaining days = depreciable base
+	stamp_ok = (
+		str(stamp.repriced_from) == "2020-01-01"
+		and cint(stamp.basis_remaining_days) == days
+		and abs(flt(stamp.basis_depreciable_base) - base) < 0.01
+		and abs(flt(stamp.basis_daily_rate) - rate) < 1e-6
+		and abs(flt(jan20.daily_rate) - rate) < 1e-6
+	)
+	shown = (
+		f"NBV at month 36 {nbv_at_36:,.2f}; after impairment {base:,.2f}; rate "
+		f"{flt(jan20.daily_rate, 6)}; Jan 2020 row {got:,.2f}"
+	)
+	if got == doc:
+		return "PASS", shown
+	if got == live and stamp_ok:
+		return (
+			"DEVIATION",
+			f"{shown} = {base:,.2f} / {days} days from 01/01/2020 (FA-014 downward event on a posted "
+			f"day, {CH12_NOTE}); stamp agrees; the document chain prices 3,500,000 / 730 days: "
+			f"Jan 2020 {doc:,.2f}",
+		)
 	return (
-		("PASS" if ok else "FAIL"),
-		f"NBV at month 36 {nbv_at_36:,.2f} (doc chain says 4,500,000); after impairment "
-		f"{nbv_at_36 - 1_000_000:,.2f} over 730 days -> {rate}/day; Jan 2020 row "
-		f"{flt(jan20.depreciation_amount):,.2f} (want {31 * rate:,.2f}); doc states 148,630.14",
+		"FAIL",
+		f"{shown}; want {rate:.6f}/day over {days} days from 01/01/2020: Jan 2020 {live:,.2f}; "
+		f"stamp {dict(stamp)} agrees={stamp_ok}",
 	)
 
 

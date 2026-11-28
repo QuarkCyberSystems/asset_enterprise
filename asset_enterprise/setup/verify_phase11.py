@@ -1420,17 +1420,33 @@ def _run():
 		w1.save()
 		w1.submit()
 		w_rows = frappe.db.sql("""
-			select ds.depreciation_amount from `tabDepreciation Schedule` ds
+			select ds.schedule_date, ds.depreciation_amount from `tabDepreciation Schedule` ds
 			join `tabAsset Depreciation Schedule` ads on ds.parent = ads.name
 			where ads.asset = %s and ads.status='Active' and ads.docstatus=1
-			order by ds.schedule_date limit 15""", w1.name)
-		amts = [flt(r[0]) for r in w_rows]
+			order by ds.schedule_date""", w1.name)
 		# WDV declines YEAR over year (equal monthly rows within a year);
 		# our flattened rebuild would instead show day-count variation
-		# month to month and no year step.
-		t14_ok = len(amts) >= 14 and amts[1] > amts[13] and amts[1] == amts[2]
-		print(f"t14    WDV curve preserved: yr1 {amts[1:3]} vs yr2 {amts[13:14]} "
-		      f"(want yearly decline, flat within year) {'OK' if t14_ok else 'FAIL'}")
+		# month to month and no year step. Core steps the WDV base at each
+		# FISCAL year end, and this asset starts depreciating today, so the
+		# rows are grouped by the fiscal year they fall in, not by index (a
+		# November start puts row 1 in December and row 2 in the next year).
+		# The first row (first-period proration) and the last (it lands the
+		# remaining value) are not part of the curve.
+		from erpnext.accounts.utils import get_fiscal_year
+
+		by_year = {}
+		for when, amount in w_rows[1:-1]:
+			by_year.setdefault(get_fiscal_year(when, company=company)[0], []).append(flt(amount))
+		years = list(by_year.values())[:2]
+		t14_ok = (
+			len(years) == 2
+			and all(len(set(y)) == 1 for y in years)
+			and years[0][0] > years[1][0]
+			and max(len(y) for y in years) >= 2
+		)
+		print(f"t14    WDV curve preserved: by fiscal year {[sorted(set(y)) for y in years]} "
+		      f"({[len(y) for y in years]} rows) (want yearly decline, flat within year) "
+		      f"{'OK' if t14_ok else 'FAIL'}")
 		ok = ok and t14_ok
 
 		# T15–T17 (client, 19/08 — ACC-JV-2026-00661): the transaction
