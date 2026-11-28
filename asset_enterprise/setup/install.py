@@ -253,7 +253,7 @@ def register_asset_accounting_dimension():
 	"Unknown column 'asset' in 'SELECT'".
 
 	The registration is the platform's one helper
-	(`qcs_platform.core.fields.register_dimension`, cross-app S-3): it
+	(`qcs_platform.core.fields.register_dimension`): it
 	calls the framework's own builder synchronously and inserts the row
 	without `on_update`, so nothing is enqueued and no worker races the
 	installer on tabCustom Field (MariaDB 1020). Re-run on each migrate it
