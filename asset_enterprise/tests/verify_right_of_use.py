@@ -79,13 +79,17 @@ def figure(label, actual, expected, tol=0.01):
 	check(label, abs(flt(actual) - flt(expected)) <= tol, f"{flt(actual, 2):,.2f} vs {flt(expected, 2):,.2f}")
 
 
-def refused(label, fn, contains=""):
+def refused(label, fn, contains="", then=None):
+	"""`fn` refuses with `contains` in its message; `then` (label, predicate) is
+	read before the refusal is rolled back, while anything `fn` wrote still shows."""
 	frappe.db.savepoint("ae_rou_refusal")
 	try:
 		fn()
 		check(label, False, "accepted")
 	except frappe.ValidationError as exc:
 		check(label, contains.lower() in str(exc).lower(), str(exc)[:200])
+		if then:
+			check(then[0], then[1]())
 	finally:
 		frappe.db.rollback(save_point="ae_rou_refusal")
 		frappe.clear_messages()
@@ -521,15 +525,16 @@ def refusal_cases(fx, stub):
 		object_name=asset, account=fx.pnl), contains="clearing account")
 	refused("r6 a remeasurement dated before posted depreciation is refused", lambda: lease.push("remeasurement", 1_000,
 		date(2026, 11, 30), object_name=asset), contains="posted")
-	# LDR-31 (CE r2 M2-3): a remeasurement with an earlier period unposted is refused, as the partial scrap is
+	# LDR-31: a remeasurement with an earlier period unposted is refused, as the partial scrap is
 	late = Lease(stub, fx, "R6L")
 	behind = late.recognise(cost=1_000_000, commencement=date(2026, 1, 31), end=date(2030, 12, 31))[1]
 	post_depreciation(behind, date(2026, 11, 30))
 	refused("r6 a mid-month remeasurement with an earlier month unposted is refused (VR-043)",
-		lambda: late.push("remeasurement", 1_000, date(2027, 1, 15), object_name=behind), contains="")
-	check("r6 and nothing is posted on the remeasurement date",
-		not frappe.db.exists("Journal Entry Account", {"reference_name": behind, "docstatus": 1,
-			"parent": ("in", frappe.get_all("Journal Entry", filters={"posting_date": date(2027, 1, 15)}, pluck="name") or [""])}))
+		lambda: late.push("remeasurement", 1_000, date(2027, 1, 15), object_name=behind), contains="not up to date",
+		then=("r6 and nothing is posted for the asset, before the refusal is rolled back",
+			lambda: not frappe.db.sql("""select 1 from `tabGL Entry` where against_voucher = %s and posting_date >= %s
+				limit 1""", (behind, date(2026, 12, 1)))
+			and not frappe.db.exists("Asset Value Adjustment", {"asset": behind, "date": date(2027, 1, 15)})))
 	refused("r6 a right-of-use asset is not scrapped by hand", lambda: frappe.get_doc({"doctype": "Scrap Transaction",
 		"company": fx.company, "asset": asset, "transaction_date": date(2027, 1, 31), "scrap_type": "Full Scrap",
 		"scrapping_type": "Damage"}).insert(), contains="right-of-use")
