@@ -1,5 +1,5 @@
-"""The book Enable Depreciation uses when the caller names none (GAP-011,
-cross-app S-3 of 2026-12-22). Run:
+"""The book Enable Depreciation uses when the caller names none (GAP-011).
+Run:
 
     bench --site <site> execute asset_enterprise.tests.verify_finance_book_fallback.run
 
@@ -9,7 +9,8 @@ runbook step 2) and a company with no default book unless the case sets one.
 
   fb1  no book on the asset, none on its category, no company default: the
        row and the schedule stay blank, and the asset is in the Fixed Asset
-       Register (core reads a blank book as the default one)
+       Register (core reads a blank book as the default one), where an asset
+       enabled in another app's book is not
   fb2  the category lists one book: that book
   fb3  the category lists two books, the company's default is the second:
        the company's default
@@ -18,7 +19,15 @@ runbook step 2) and a company with no default book unless the case sets one.
   fb5  no category book, a company default: the company's default
   fb6  a book on the asset's own row: that book, and one row only
   fb7  a book named by the caller wins over all of these
-  fb8  the dialog prefill and the server agree on the book (fb2 / fb3)
+  fb8  the dialog prefill and the server agree on the book: one category
+       row, two rows, no category row under a company default, and a book on
+       the asset's own row beside another category book (one row left)
+  fb9  a category row with a blank book, no company default: blank
+  fb10 a category row with a blank book under a company default: blank
+  fb11 category rows [book, blank]: the book; [blank, book] under that book
+       as the company default: the book
+  fb12 Edit Depreciation keeps a blank book although the category and the
+       company now name one
 
 Savepoint-rolled-back.
 """
@@ -61,6 +70,23 @@ def _category_books(category, books):
 				"frequency_of_depreciation": 1,
 			}
 		).db_insert()
+
+
+def _own_row(asset_name, book):
+	frappe.get_doc(
+		{
+			"doctype": "Asset Finance Book",
+			"parent": asset_name,
+			"parenttype": "Asset",
+			"parentfield": "finance_books",
+			"idx": 1,
+			"docstatus": 1,
+			"finance_book": book,
+			"depreciation_method": "Straight Line",
+			"total_number_of_depreciations": 24,
+			"frequency_of_depreciation": 1,
+		}
+	).db_insert()
 
 
 def _asset(company):
@@ -134,6 +160,14 @@ def _run():
 			register_row(company, a1.name) is not None,
 			f"{a1.name}",
 		)
+		control = _asset(company)
+		_enable(control.name, finance_book=OTHER_APP_BOOK)
+		_check(
+			"fb1",
+			"control: an asset in another app's book is not in the register",
+			register_row(company, control.name) is None,
+			f"{control.name}",
+		)
 
 		_category_books(category, [BOOK_A])
 		a2 = _asset(company)
@@ -173,20 +207,7 @@ def _run():
 
 		frappe.db.set_value("Company", company, "default_finance_book", None, update_modified=False)
 		a6 = _asset(company)
-		frappe.get_doc(
-			{
-				"doctype": "Asset Finance Book",
-				"parent": a6.name,
-				"parenttype": "Asset",
-				"parentfield": "finance_books",
-				"idx": 1,
-				"docstatus": 1,
-				"finance_book": BOOK_A,
-				"depreciation_method": "Straight Line",
-				"total_number_of_depreciations": 24,
-				"frequency_of_depreciation": 1,
-			}
-		).db_insert()
+		_own_row(a6.name, BOOK_A)
 		rows, schedules = _enable(a6.name)
 		_check(
 			"fb6",
@@ -199,6 +220,87 @@ def _run():
 		a7 = _asset(company)
 		rows, schedules = _enable(a7.name, finance_book=BOOK_B)
 		_check("fb7", "the caller's book wins", rows == [BOOK_B] and schedules == [BOOK_B], f"{rows} {schedules}")
+
+		# the dialog with no category row under a company default
+		_category_books(category, [])
+		frappe.db.set_value("Company", company, "default_finance_book", BOOK_B, update_modified=False)
+		a8 = _asset(company)
+		prefill = enable_depreciation_defaults(a8.name).get("finance_book")
+		rows, _schedules = _enable(a8.name, finance_book=prefill)
+		_check("fb8", "the dialog prefills the company's default (no category row)", prefill == BOOK_B and rows == [BOOK_B], f"{prefill} {rows}")
+
+		# the dialog for an asset with a row of its own beside another category book
+		frappe.db.set_value("Company", company, "default_finance_book", None, update_modified=False)
+		_category_books(category, [BOOK_B])
+		a9 = _asset(company)
+		_own_row(a9.name, BOOK_A)
+		prefill = enable_depreciation_defaults(a9.name).get("finance_book")
+		rows, schedules = _enable(a9.name, finance_book=prefill)
+		_check(
+			"fb8",
+			"the dialog prefills the asset's own book, one row left",
+			prefill == BOOK_A and rows == [BOOK_A] and schedules == [BOOK_A],
+			f"{prefill} {rows} {schedules}",
+		)
+
+		_category_books(category, [None])
+		a10 = _asset(company)
+		rows, schedules = _enable(a10.name)
+		_check("fb9", "a blank category row, no company default: blank", rows == [None] and schedules == [None], f"{rows} {schedules}")
+
+		frappe.db.set_value("Company", company, "default_finance_book", BOOK_B, update_modified=False)
+		a11 = _asset(company)
+		rows, schedules = _enable(a11.name)
+		_check("fb10", "a blank category row under a company default: blank", rows == [None] and schedules == [None], f"{rows} {schedules}")
+
+		frappe.db.set_value("Company", company, "default_finance_book", None, update_modified=False)
+		_category_books(category, [BOOK_A, None])
+		a12 = _asset(company)
+		rows, schedules = _enable(a12.name)
+		_check("fb11", "category rows [book, blank]: the book", rows == [BOOK_A] and schedules == [BOOK_A], f"{rows} {schedules}")
+
+		frappe.db.set_value("Company", company, "default_finance_book", BOOK_A, update_modified=False)
+		_category_books(category, [None, BOOK_A])
+		a13 = _asset(company)
+		rows, schedules = _enable(a13.name)
+		_check(
+			"fb11",
+			"category rows [blank, book] under that book as the company default: the book",
+			rows == [BOOK_A] and schedules == [BOOK_A],
+			f"{rows} {schedules}",
+		)
+
+		# Edit Depreciation keeps the book the asset had, blank included
+		frappe.db.set_value("Company", company, "default_finance_book", None, update_modified=False)
+		_category_books(category, [])
+		a14 = _asset(company)
+		rows, _schedules = _enable(a14.name)
+		_category_books(category, [BOOK_A])
+		frappe.db.set_value("Company", company, "default_finance_book", BOOK_B, update_modified=False)
+		from asset_enterprise.depreciation import edit_depreciation
+
+		edit_depreciation(
+			a14.name,
+			total_number_of_depreciations=36,
+			frequency_of_depreciation=1,
+			depreciation_start_date=get_first_day(add_months(nowdate(), -1)),
+		)
+		after = frappe.get_all(
+			"Asset Finance Book", filters={"parent": a14.name, "parenttype": "Asset"}, pluck="finance_book"
+		)
+		schedules = frappe.get_all(
+			"Asset Depreciation Schedule",
+			filters={"asset": a14.name, "status": "Active", "docstatus": 1},
+			fields=["finance_book", "total_number_of_depreciations"],
+		)
+		_check(
+			"fb12",
+			"Edit keeps a blank book",
+			rows == [None]
+			and after == [None]
+			and [(s.finance_book, s.total_number_of_depreciations) for s in schedules] == [(None, 36)],
+			f"before {rows} after {after} schedules {[(s.finance_book, s.total_number_of_depreciations) for s in schedules]}",
+		)
 	finally:
 		frappe.db.rollback(save_point="fb_fallback")
 	left = [b for b in (OTHER_APP_BOOK, BOOK_A, BOOK_B) if frappe.db.exists("Finance Book", b)]

@@ -1463,8 +1463,10 @@ def charge_stranded_value(asset_name, posting_date, source_doc, transaction_type
 def default_finance_book(asset):
 	"""The book an asset depreciates in when none is named: the book on its
 	own row, else its category's (the company's default book when the
-	category lists it, else the first row, as the dialog prefills and core
-	fills a new asset), else the company's default book, else none.
+	category lists it, else the first row; core fills a new asset with every
+	category row, and the first is the one it reads), else the company's
+	default book, else none. The Enable Depreciation dialog prefills the same
+	book (api.enable_depreciation_defaults).
 
 	A blank book stays blank: core's Fixed Asset Register reads it as the
 	default book. Never just any Finance Book on the site: another app's
@@ -1473,7 +1475,10 @@ def default_finance_book(asset):
 	The asset's own row is read first, so no second row is left beside the
 	one it already has (ACC-ASS-2026-00066)."""
 	own = frappe.db.get_value(
-		"Asset Finance Book", {"parent": asset.name, "parenttype": "Asset"}, "finance_book"
+		"Asset Finance Book",
+		{"parent": asset.name, "parenttype": "Asset"},
+		"finance_book",
+		order_by="idx",
 	)
 	if own:
 		return own
@@ -1502,8 +1507,12 @@ def enable_depreciation(
 	available_for_use_date=None,
 	prior_life_days=0,
 	depreciation_basis_date=None,
+	keep_finance_book=0,
 ):
 	"""GAP-011: amendment-free enablement on a submitted asset.
+
+	`keep_finance_book` takes `finance_book` as given, blank included, for
+	a caller that re-enables an asset in the book it already had.
 
 	Core clears finance_books when calculate_depreciation=0 and blocks
 	re-enabling without amendment. Here: flag on + Asset Finance Book row
@@ -1548,7 +1557,7 @@ def enable_depreciation(
 	if months <= 0:
 		frappe.throw(_("Total useful life must be positive."))
 
-	if not finance_book:
+	if not finance_book and not cint(keep_finance_book):
 		finance_book = default_finance_book(asset)
 
 	# §4.4: the depreciation BASIS is when the asset went into service,
@@ -1841,6 +1850,7 @@ def edit_depreciation(
 		finance_book=before.finance_book,
 		depreciation_method=depreciation_method,
 		available_for_use_date=available_for_use_date or asset.available_for_use_date,
+		keep_finance_book=1,
 	)
 	frappe.get_doc("Asset", asset_name).add_comment(
 		"Comment",
