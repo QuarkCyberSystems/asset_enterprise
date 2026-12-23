@@ -1439,8 +1439,26 @@ def _later_shape_failures(run, legs, fixture, field, moved):
 		return sum(flt(leg.debit) - flt(leg.credit) for leg in by_voucher.get(voucher, ()) if leg.account == fa)
 
 	shape = run.shape
-	if shape == "scrap_restore" and not (fa_net(run.vouchers[1]) == -run.amount and fa_net(run.vouchers[2]) == run.amount):
-		failures.append(f"scrap_restore: scrap / restore fixed-asset legs {fa_net(run.vouchers[1])} / {fa_net(run.vouchers[2])}")
+	if shape == "scrap_restore":
+		# The scrap's own rows and the restore's: an event-posted scrap is
+		# restored by the engine reversal under the same Scrap Transaction
+		# (R5-3), so the voucher alone no longer tells them apart.
+		from asset_enterprise.setup.test_fixtures import own_rows, reversal_rows
+
+		scrap = run.vouchers[1]
+		scrap_doctype = "Scrap Transaction" if frappe.db.exists("Scrap Transaction", scrap) else "Journal Entry"
+		fields = ("name", "voucher_no", "account", "debit", "credit")
+		names = {leg.name for leg in legs}
+		scrapped = [r for r in own_rows(scrap_doctype, scrap, fields) if r.name in names]
+		restored = [r for r in reversal_rows(scrap_doctype, scrap, fields) if r.name in names]
+
+		def net(rows):
+			return sum(flt(r.debit) - flt(r.credit) for r in rows if r.account == fa)
+
+		under = {r.voucher_no for r in restored}
+		if not (net(scrapped) == -run.amount and net(restored) == run.amount and under == {run.vouchers[2]}):
+			failures.append(f"scrap_restore: scrap / restore fixed-asset legs {net(scrapped)} / {net(restored)} "
+			                f"(restore under {sorted(under)}, want {run.vouchers[2]})")
 	if shape == "ava_reversal" and not (fa_net(run.vouchers[1]) == -3_000 and fa_net(run.vouchers[2]) == 3_000):
 		failures.append(f"ava_reversal: write-down / reversal legs {fa_net(run.vouchers[1])} / {fa_net(run.vouchers[2])}")
 	if shape in ("sale", "sale_cancel", "sale_return", "blank_sale"):
@@ -1881,19 +1899,40 @@ def e35():
 	ava.flags.ignore_permissions = True
 	ava.insert()
 	ava.submit()
-	original = frappe.get_doc("Journal Entry", ava.journal_entry)
-	old_cc = next(r.cost_center for r in original.accounts if r.debit_in_account_currency)
+	# The AVA's posting rows (its journal's, or its own under it, R5-2) and,
+	# after the reversal, the rows that reverse them: the mirror journal, or
+	# the engine reversal under the Reversal AVA.
+	from asset_enterprise import reversal as reversal_mod
+	from asset_enterprise.setup.test_fixtures import own_rows, posting_voucher, reversal_rows
+
+	fields = ("account", "cost_center", "debit", "credit", "voucher_no", "accounting_event")
+	original = own_rows("Asset Value Adjustment", ava.name, fields)
+	if not original:
+		return False, f"{ava.name} posted no rows"
+	old_cc = next(r.cost_center for r in original if flt(r.debit))
 	new_cc = frappe.db.get_value("Cost Center", {"company": company, "is_group": 0, "name": ("!=", old_cc)}, "name")
 	frappe.db.set_value("Asset", asset.name, "acquisition_cost_center", new_cc)
 	ava.reverse()
-	reversal = frappe.db.get_value("Asset Value Adjustment",
-		{"reversal_of_ava": ava.name, "docstatus": 1}, "journal_entry")
-	mirror = frappe.get_doc("Journal Entry", reversal)
-	original.reload()
-	ok = mirror.is_reversal and mirror.reversal_of == original.name and original.reversed_by == mirror.name
-	ok = ok and all(a.cost_center == b.cost_center and a.debit_in_account_currency == b.credit_in_account_currency
-		and a.credit_in_account_currency == b.debit_in_account_currency for a, b in zip(original.accounts, mirror.accounts))
-	return bool(ok), f"{original.name} <-> {mirror.name}; attribution preserved after origin changed to {new_cc}"
+	reversal = frappe.db.get_value("Asset Value Adjustment", {"reversal_of_ava": ava.name, "docstatus": 1}, "name")
+	if not reversal:
+		return False, f"{ava.name}: no submitted Reversal AVA"
+	mirror = reversal_rows("Asset Value Adjustment", ava.name, fields)
+	original = own_rows("Asset Value Adjustment", ava.name, fields)  # still posted after the reversal
+	voucher = posting_voucher("Asset Value Adjustment", reversal)
+	# back-references both ways: the documents name each other, and the
+	# reversal rows were found through the reversal's link to the original
+	# posting (a reversal event's `reverses`, a mirror journal's reversal_of)
+	ok = (frappe.db.get_value("Asset Value Adjustment", ava.name, reversal_mod.REVERSAL_LINKS["Asset Value Adjustment"]) == reversal
+		and bool(mirror) and {r.voucher_no for r in mirror} == {voucher})
+	je = frappe.db.get_value("Asset Value Adjustment", ava.name, "journal_entry")
+	if je:  # a journal-posted AVA: the journals name each other too
+		ok = ok and frappe.db.get_value("Journal Entry", je, "reversed_by") == voucher
+	# every row comes back on its posted centre, amounts swapped
+	ok = ok and len(original) == len(mirror) and sorted(
+		(r.account, r.cost_center, flt(r.debit), flt(r.credit)) for r in original) == sorted(
+		(r.account, r.cost_center, flt(r.credit), flt(r.debit)) for r in mirror)
+	return bool(ok), (f"{ava.name} {[(r.account, r.cost_center, r.debit, r.credit) for r in original]} <-> {reversal} "
+		f"{[(r.account, r.cost_center, r.debit, r.credit) for r in mirror]}; attribution preserved after origin changed to {new_cc}")
 
 
 @case("E-36", "R174 / R211 / §3.7", "Repair reversal owns its GL voucher, date, fiscal year and two-way audit links")
@@ -2700,7 +2739,10 @@ def e46():
 		return None
 
 	def journals_posted(names):
-		return all(frappe.db.get_value("Journal Entry", n, "docstatus") == 1 for n in names if n)
+		# a journal still submitted, or (an event-posted AVA, R5-2) its rows still under it
+		from asset_enterprise.setup.test_fixtures import original_posted
+
+		return all(original_posted(n) for n in names if n)
 
 	def check_pair(doc, journals):
 		dt, link = doc.doctype, reversal.REVERSAL_LINKS[doc.doctype]
@@ -2746,7 +2788,9 @@ def e46():
 	ava.flags.ignore_mandatory = True
 	ava.insert(ignore_permissions=True)
 	ava.submit()
-	ava_counter = check_pair(ava, [ava.journal_entry])
+	from asset_enterprise.setup.test_fixtures import posting_voucher
+
+	ava_counter = check_pair(ava, [posting_voucher("Asset Value Adjustment", ava.name)])
 
 	# --- Capitalized Maintenance
 	target = make_test_asset(company, gross=40_000, submit=True)

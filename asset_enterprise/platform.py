@@ -344,8 +344,15 @@ def capability_uses():
 	)
 
 
+def _posting():
+	from asset_enterprise import ae_events
+
+	return ae_events.registration() if ae_events.enabled() else None
+
+
 def get_registration():
 	from asset_enterprise.allocation_handover import AssetReceiver
+	from asset_enterprise.right_of_use import RightOfUseReceiver
 
 	try:
 		return Registration(
@@ -356,7 +363,11 @@ def get_registration():
 			requires=REQUIRES,
 			platform_contract=PLATFORM_CONTRACT,
 			capability_uses=capability_uses(),
-			handover_receivers=(AssetReceiver(),),
+			handover_receivers=(AssetReceiver(), RightOfUseReceiver()),
+			# lease spec §11.3 (R5-2, R5-3): the AVA, the scrap and the right-of-use
+			# acquisition post as accounting events under their own document
+			posting=_posting(),
+			gl_vouchers=(("Asset Value Adjustment", None), ("Scrap Transaction", None), ("Asset", "Asset")),
 		)
 	except TypeError as exc:
 		# a platform before Build 0.2 step 4 has no capability_uses (before

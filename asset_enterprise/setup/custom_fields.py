@@ -29,6 +29,28 @@ CUSTOM_FIELDS = {
 	],
 	# ------------------------------------------------------------------ Asset
 	"Asset": [
+		# IFRS 16 (lease spec §11.2): a right-of-use asset is raised by a
+		# lease through the RIGHT_OF_USE receiver; its opening entry credits
+		# the lease's clearing account instead of the asset suspense account
+		{
+			"fieldname": "raised_by_document",
+			"fieldtype": "Data",
+			"label": "Raised By",
+			"read_only": 1,
+			"no_copy": 1,
+			"depends_on": "raised_by_document",
+			"insert_after": "asset_type",
+		},
+		{
+			"fieldname": "right_of_use_clearing_account",
+			"fieldtype": "Link",
+			"label": "Right-of-use Clearing Account",
+			"options": "Account",
+			"read_only": 1,
+			"no_copy": 1,
+			"depends_on": "right_of_use_clearing_account",
+			"insert_after": "raised_by_document",
+		},
 		# GAP-036 (client request 17/08/2026): a container that groups
 		# physical assets without being one itself. Carries no value, never
 		# depreciates, cannot be disposed — it exists to give the tree a
@@ -274,6 +296,16 @@ CUSTOM_FIELDS = {
 			"label": "Forbid Value Adjustment Without Depreciation",
 			"insert_after": "non_depreciable_category",
 			"description": "When set, a manual Asset Value Adjustment is refused for an asset of this category that is not depreciating. Adjustments raised by an invoice or a project settlement, and reversals, are not affected.",
+		},
+		# IFRS 16 (lease spec §11.2): the category of right-of-use assets a
+		# lease raises through the RIGHT_OF_USE receiver; a Lease
+		# Remeasurement is accepted only on an asset of such a category
+		{
+			"fieldname": "is_right_of_use",
+			"fieldtype": "Check",
+			"label": "Right-of-use Assets",
+			"insert_after": "forbid_value_adjustment_without_depreciation",
+			"description": "Assets of this category are right-of-use assets a lease raises (IFRS 16). Lease remeasurements and lease derecognitions apply only to them.",
 		},
 	],
 	# ---------------------------------------------------- Asset Capitalization
@@ -553,7 +585,7 @@ CUSTOM_FIELDS = {
 			"fieldname": "transaction_type",
 			"fieldtype": "Select",
 			"label": "Transaction Type",
-			"options": "\nInitial Impairment\nUpward Revaluation\nInvoice Adjustment\nUseful Life Adjustment\nValue + Life Adjustment\nProject Settlement\nCost Allocation Handover",
+			"options": "\nInitial Impairment\nUpward Revaluation\nInvoice Adjustment\nUseful Life Adjustment\nValue + Life Adjustment\nProject Settlement\nCost Allocation Handover\nLease Remeasurement",
 			"insert_after": "company",
 		},
 		# GAP-030 (GA-0002-02): the pending allocation positions a Cost
@@ -634,6 +666,27 @@ CUSTOM_FIELDS = {
 			"read_only": 1,
 			"insert_after": "exhaustion_journal_entry",
 		},
+		# IFRS 16 (v1.3 §8.6, lease spec LM-AD-13): a Lease Remeasurement may
+		# restart the asset on a fresh cost base - accumulated depreciation
+		# closed into cost, net book value unchanged
+		{
+			"fieldname": "reset_accumulated_depreciation",
+			"fieldtype": "Check",
+			"label": "Reset Accumulated Depreciation",
+			"read_only": 1,
+			"insert_after": "reversal_of_ava",
+			"depends_on": "eval:doc.transaction_type==='Lease Remeasurement'",
+		},
+		{
+			"fieldname": "accumulated_depreciation_reset",
+			"fieldtype": "Currency",
+			"label": "Accumulated Depreciation Reset",
+			"read_only": 1,
+			"no_copy": 1,
+			"insert_after": "reset_accumulated_depreciation",
+			"depends_on": "eval:doc.reset_accumulated_depreciation",
+		},
+
 		# D-081 (15/10): a reduction raised for another module's document
 		# (Project Accounting's Negative Settlement line) — the document it
 		# was raised for, so undo_asset_value_reduction finds it

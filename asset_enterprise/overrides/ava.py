@@ -46,11 +46,14 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 		# account from the account-resolution chain by transaction type;
 		# the user can still override.
 		if self._enterprise():
-			from asset_enterprise import allocation_handover
+			from asset_enterprise import allocation_handover, right_of_use
 
 			# GAP-030 (GA-0002-02): the account, cost centre and amount of a
 			# Cost Allocation Handover are the positions it takes
 			allocation_handover.validate(self)
+			# IFRS 16 (v1.3 §8.6): a Lease Remeasurement is raised by a lease
+			# on a right-of-use asset, against the lease's clearing account
+			right_of_use.validate_remeasurement(self)
 			self._refuse_manual_invoice_adjustment()
 			self._refuse_manual_project_settlement()
 			self._refuse_forbidden_without_depreciation()
@@ -247,16 +250,38 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 				credit_entry[fieldname] = debit_entry[fieldname] = value
 
 	def make_asset_revaluation_entry(self):
-		if not (self._enterprise() and self.get("reversal_of_ava")):
+		"""R5-2 (lease spec §11.3): the AVA posts its own accounting event
+		under itself in place of core's revaluation journal; a Reversal AVA is
+		the engine reversal of the original's event. An original posted as a
+		journal before events keeps its mirror journal."""
+		if not self._enterprise():
 			return super().make_asset_revaluation_entry()
-		from asset_enterprise.restore import _mirror_je
+		from asset_enterprise import ae_events
 
-		original = frappe.db.get_value("Asset Value Adjustment", self.reversal_of_ava, "journal_entry")
-		if original:
-			mirror = _mirror_je(original,
-				_("Reversal AVA {0} of {1}").format(self.name, self.reversal_of_ava),
-				posting_date=self.date)
-			self.db_set("journal_entry", mirror)
+		if self.get("reversal_of_ava"):
+			original = frappe.db.get_value("Asset Value Adjustment", self.reversal_of_ava, "journal_entry")
+			if original:
+				from asset_enterprise.restore import _mirror_je
+
+				mirror = _mirror_je(original,
+					_("Reversal AVA {0} of {1}").format(self.name, self.reversal_of_ava),
+					posting_date=self.date)
+				self.db_set("journal_entry", mirror)
+				return
+			ae_events.reverse("Asset Value Adjustment", self.reversal_of_ava, self.doctype, self.name, self.date,
+				narration=f"Reversal AVA {self.name} of {self.reversal_of_ava}")
+			return
+		if not ae_events.enabled():
+			return super().make_asset_revaluation_entry()
+		reset = flt(self.get("accumulated_depreciation_reset")) if self.get("reset_accumulated_depreciation") else 0
+		ae_events.post_value_adjustment(self, reset=reset)
+
+	def posting_voucher(self):
+		"""(voucher type, voucher no) of what this AVA posted: its journal when
+		it posted one (before events, or a mirror of such), else itself."""
+		if self.get("journal_entry"):
+			return None, None
+		return self.doctype, self.name
 
 	# ------------------------------------------------------------- submit
 	def before_submit(self):
@@ -299,6 +324,8 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			and (
 				flt(self.get("adjusted_life_months") or 0)
 				or flt(self.get("adjusted_life_days") or 0)
+				# v1.3 §8.6 point 7: a reset with no repricing posts only the reset entry
+				or flt(self.get("accumulated_depreciation_reset") or 0)
 			)
 		)
 		if self._enterprise():
@@ -306,6 +333,10 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			# value change — defer it and regenerate below (§4.3).
 			frappe.flags.ae_defer_reschedule = self.asset
 		try:
+			if ul_only and self._enterprise():
+				# no difference, so core's on_submit is skipped; a fresh cost base
+				# reset or a reversal of one still posts (v1.3 §8.6 point 7)
+				self.make_asset_revaluation_entry()
 			if not ul_only:
 				import contextlib
 
@@ -330,16 +361,20 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 				"name",
 			)
 			if original_ft:
+				voucher_type, voucher_no = self.posting_voucher()
 				tcc.reverse(
 					original_ft,
 					self,
 					posting_date=self.date,
 					journal_entry=self.get("journal_entry"),
+					voucher_type=voucher_type,
+					voucher_no=voucher_no,
 				)
 			frappe.db.set_value(
 				"Asset Value Adjustment", self.reversal_of_ava,
 				"reversed_by_ava", self.name, update_modified=False,
 			)
+
 			# A reversed life adjustment must swing the horizon back too.
 			if flt(self.get("adjusted_life_months") or 0) or flt(self.get("adjusted_life_days") or 0):
 				self._apply_life_adjustment(
@@ -357,6 +392,12 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			return
 
 		category, hav_delta, life_delta = self._classify()
+		accum_delta = 0
+		if self.get("reset_accumulated_depreciation") and flt(self.get("accumulated_depreciation_reset")):
+			# LM-AD-13: the fresh cost base closes accumulated depreciation into cost, in the same voucher
+			reset = flt(self.accumulated_depreciation_reset)
+			hav_delta, accum_delta = hav_delta - reset, -reset
+		voucher_type, voucher_no = self.posting_voucher()
 		tcc.apply(
 			source_doc=self,
 			category=category,
@@ -364,11 +405,15 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			asset=self.asset,
 			posting_date=self.date,
 			amount=abs(flt(self.difference_amount))
+			or abs(flt(self.get("accumulated_depreciation_reset") or 0))
 			or abs(flt(self.get("adjusted_life_months") or 0))
 			or abs(flt(self.get("adjusted_life_days") or 0)),
 			hav_delta=hav_delta,
+			accum_delta=accum_delta,
 			life_delta_months=life_delta,
 			journal_entry=self.get("journal_entry"),
+			voucher_type=voucher_type,
+			voucher_no=voucher_no,
 		)
 
 		# GAP-013 (Phase 11 F2): a life delta genuinely moves the
@@ -462,6 +507,10 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 			return "Revaluation", diff, 0
 		if ttype in ("Invoice Adjustment", "Project Settlement", "Cost Allocation Handover"):
 			return "Addition", diff, 0
+		if ttype == "Lease Remeasurement":
+			# v1.3 §8.6: the value moves against the lease; the end of the
+			# right of use may move with it (life fields optional)
+			return "Remeasurement", diff, life
 		if ttype == "Value + Life Adjustment":
 			# §3.4 multi-treatment collapses into one FT carrying both deltas.
 			category = "Revaluation" if diff > 0 else "Impairment"
@@ -480,7 +529,7 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 
 	def reversal_note(self):
 		if not self.get("journal_entry"):
-			return _("Depreciation recalculates from that date.")
+			return _("The reversal of this adjustment's ledger entries posts on that date and depreciation recalculates from it.")
 		return _("The mirror of journal entry {0} posts on that date and depreciation recalculates from it.").format(
 			self.journal_entry
 		)
@@ -509,6 +558,9 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 				"difference_account": self.get("difference_account"),
 				"cost_center": self.get("cost_center"),
 				"reversal_of_ava": self.name,
+				"reset_accumulated_depreciation": self.get("reset_accumulated_depreciation"),
+				"accumulated_depreciation_reset": -flt(self.get("accumulated_depreciation_reset") or 0) or None,
+				"raised_by_document": self.get("raised_by_document"),
 			}
 		)
 		reversal.flags.ignore_links = True
@@ -526,7 +578,7 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 
 # AVA types raised by another flow, never typed by hand (the two refusals
 # above); a category's value-adjustment rule does not apply to them
-SYSTEM_RAISED_TYPES = ("Invoice Adjustment", "Project Settlement")
+SYSTEM_RAISED_TYPES = ("Invoice Adjustment", "Project Settlement", "Lease Remeasurement")
 # the types that change the useful life (§3.4)
 LIFE_TYPES = ("Useful Life Adjustment", "Value + Life Adjustment")
 

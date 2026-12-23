@@ -46,6 +46,7 @@ CATEGORIES = frozenset(
 		"Revaluation",
 		"Useful Life Adjustment",
 		"Depreciation",
+		"Remeasurement",
 	}
 )
 

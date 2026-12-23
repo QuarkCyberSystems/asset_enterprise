@@ -3,6 +3,8 @@
 import traceback
 
 import frappe
+
+from asset_enterprise.setup.test_fixtures import original_posted
 from frappe.utils import add_months, flt, nowdate
 
 
@@ -94,8 +96,8 @@ def _run():
 		values2 = recalculate_asset_values(a1.name, save=False)
 		r_ok = (
 			status2 != "Scrapped"
-			and srje == mirror
-			and orig_docstatus == 1
+			and (srje == mirror if srje else bool(mirror))
+			and original_posted(je1)
 			and flt(values2["historical_asset_value"]) == 80_000
 		)
 		print(

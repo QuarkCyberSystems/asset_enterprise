@@ -84,6 +84,13 @@ def run(phases=None, raise_on_fail=True):
 	print(f"\n{'=' * 20} COST ALLOCATION HANDOVER AVA {'=' * 20}")
 	results["allocation_handover_ava"] = _verdict(*_capture(verify_ava_allocation_handover.run))
 
+	# right-of-use assets through the RIGHT_OF_USE handover (lease spec §11.2,
+	# GA-0008-01 v1.3 §8.6), against a stub lease source; it rolls back
+	from asset_enterprise.tests import verify_right_of_use
+
+	print(f"\n{'=' * 20} RIGHT OF USE {'=' * 20}")
+	results["right_of_use"] = _verdict(*_capture(verify_right_of_use.run))
+
 	# the platform registration suite runs with every sweep (Build 0.1 §12)
 	from asset_enterprise.tests import smoke_platform_registration
 

@@ -11,6 +11,8 @@ CH-10 VR-037, CH-11 JE link on mass results, CH-12 day-count rule.
 import traceback
 
 import frappe
+
+from asset_enterprise.setup.test_fixtures import posting_rows
 from frappe.utils import add_days, add_months, flt, get_first_day, get_last_day, getdate, nowdate
 
 
@@ -169,7 +171,7 @@ def _run():
 		ft = frappe.db.exists("Financial Treatment", {
 			"asset": s1.name, "transaction_category": "Disposal", "status": "Posted"})
 		count_s1 = frappe.db.count("Scrap Transaction", {"asset": s1.name})
-		tx_ok = bool(tx_je) and bool(ft) and count_s1 == 1
+		tx_ok = bool(posting_rows("Scrap Transaction", tx.name)) and bool(ft) and count_s1 == 1
 		print(f"ch09   direct Scrap Transaction: JE={tx_je} FT={bool(ft)} records={count_s1} (want 1) {'OK' if tx_ok else 'FAIL'}")
 		ok = ok and tx_ok
 
@@ -188,9 +190,9 @@ def _run():
 		disposal.scrap_asset(s2.name, scrapping_type="Damage")
 		auto = frappe.db.get_value(
 			"Scrap Transaction", {"asset": s2.name, "docstatus": 1},
-			["scrap_type", "journal_entry"], as_dict=True,
+			["name", "scrap_type", "journal_entry"], as_dict=True,
 		)
-		a_ok = auto and auto.scrap_type == "Full Scrap" and auto.journal_entry
+		a_ok = auto and auto.scrap_type == "Full Scrap" and bool(posting_rows("Scrap Transaction", auto.name))
 		print(f"ch09c  auto-recorded on endpoint scrap: {auto} {'OK' if a_ok else 'FAIL'}")
 		ok = ok and bool(a_ok)
 
@@ -265,10 +267,7 @@ def _run():
 			["fixed_asset_account", "accumulated_depreciation_account"],
 			as_dict=True,
 		)
-		legs = frappe.get_all(
-			"Journal Entry Account", filters={"parent": free.journal_entry},
-			fields=["account", "cost_center"],
-		)
+		legs = posting_rows("Scrap Transaction", free.name, fields=("account", "cost_center"))
 		charge_ccs = {
 			r.cost_center for r in legs
 			if r.account not in (aca.fixed_asset_account, aca.accumulated_depreciation_account)
@@ -370,7 +369,7 @@ def _run():
 		p3_ok = (
 			st == "Scrapped"
 			and after.status != "Scrapped"
-			and after.scrap_reversal_journal_entry == mirror
+			and (after.scrap_reversal_journal_entry == mirror if after.scrap_reversal_journal_entry else bool(mirror))
 			and hav_back == 36_500
 			and accum_left < 1_000
 			and catchup

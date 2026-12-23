@@ -613,8 +613,15 @@ class EnterpriseAsset(Asset):
 					self.asset_category, self.company
 				)
 			)
+		# IFRS 16 (lease spec §11.2): a right-of-use asset is booked as
+		# acquired from the lease's clearing account, on the commencement
+		# date (its purchase date), carrying the lease's dimensions
+		rou_clearing = self.get("right_of_use_clearing_account")
 		# Throws VR-001-style when unconfigured (TC-002).
-		suspense = get_enterprise_account("asset_suspense_account", self.company, self.asset_category)
+		suspense = rou_clearing or get_enterprise_account("asset_suspense_account", self.company, self.asset_category)
+		from asset_enterprise.gl_attribution import dimension_fields
+
+		rou_dims = {f: self.get(f) for f in dimension_fields("Journal Entry Account") if rou_clearing and self.get(f)}
 
 		accounts = [
 			{
@@ -642,8 +649,22 @@ class EnterpriseAsset(Asset):
 					"cost_center": self.get("cost_center"),
 					"reference_type": "Asset",
 					"reference_name": self.name,
+					**rou_dims,
 				}
 			)
+
+		from asset_enterprise import ae_events
+
+		if rou_clearing and ae_events.enabled():
+			# lease spec §11.3: a right-of-use asset's acquisition posts as an
+			# event under the Asset, on the commencement date; not an opening balance
+			posting_date = self.get("purchase_date") or self.get("available_for_use_date")
+			event = ae_events.post_acquisition(self, gross, opening_accum, aca.fixed_asset_account,
+				aca.accumulated_depreciation_account, rou_clearing, posting_date, offset_dims=rou_dims,
+				remark=_("Right-of-use recognition of {0} from {1}").format(self.name, self.get("raised_by_document")))
+			tcc.apply(source_doc=("Asset", self.name), category="Addition", transaction_type="Existing-Asset Opening",
+				asset=self.name, posting_date=posting_date, amount=gross, voucher_type="Accounting Event", voucher_no=event)
+			return
 
 		je = frappe.get_doc(
 			{
@@ -656,8 +677,10 @@ class EnterpriseAsset(Asset):
 				# Opening Entry (GAP-037, found by E-28).
 				"is_opening": "No" if is_control_category(self.asset_category) else "Yes",
 				"company": self.company,
-				"posting_date": self.get("available_for_use_date") or frappe.utils.nowdate(),
-				"user_remark": _("Existing-Asset Opening for {0} (GAP-001)").format(self.name),
+				"posting_date": (self.get("purchase_date") if rou_clearing else None)
+				or self.get("available_for_use_date") or frappe.utils.nowdate(),
+				"user_remark": _("Right-of-use recognition of {0} from {1}").format(self.name, self.get("raised_by_document"))
+				if rou_clearing else _("Existing-Asset Opening for {0} (GAP-001)").format(self.name),
 				"accounts": accounts,
 			}
 		)
@@ -699,7 +722,7 @@ class EnterpriseAsset(Asset):
 			self.ignore_linked_doctypes = tuple(
 				set(tuple(self.get("ignore_linked_doctypes") or ()))
 				| {"GL Entry", "Journal Entry", "Financial Treatment", "Asset Activity",
-				   "Scrap Transaction", "Asset Depreciation Schedule"}
+				   "Scrap Transaction", "Asset Depreciation Schedule", "Accounting Event"}
 			)
 			# VR-005 (Phase 11b): clear the PR row flag once no live
 			# assets remain against it.
@@ -725,10 +748,28 @@ class EnterpriseAsset(Asset):
 			["name", "journal_entry"],
 			as_dict=True,
 		)
-		if not ft or not ft.journal_entry:
+		if not ft:
 			return
-
 		from asset_enterprise import tcc
+
+		if not ft.journal_entry:
+			# an acquisition posted as an event (its own voucher, never the
+			# Asset's, which core's cancel reverses wholesale): the engine
+			# reversal, on the day of the reversal (LDR-26), under its own
+			# reversal event; the treatments pair on it
+			from asset_enterprise import ae_events
+
+			self.ignore_linked_doctypes = tuple(
+				set(tuple(self.get("ignore_linked_doctypes") or ()))
+				| {"GL Entry", "Journal Entry", "Financial Treatment", "Asset Activity", "Accounting Event"}
+			)
+			on_date = frappe.flags.get("ae_reversal_date") or frappe.utils.nowdate()
+			reversed_by = ae_events.reverse("Asset", self.name, "Asset", self.name, on_date,
+				narration=_("Reversal of the acquisition of {0} (asset reversal)").format(self.name))
+			if reversed_by:
+				tcc.reverse(ft.name, ("Asset", self.name), posting_date=on_date, voucher_type="Accounting Event",
+					voucher_no=reversed_by[0])
+			return
 		from asset_enterprise.restore import _mirror_je
 
 		self.ignore_linked_doctypes = tuple(

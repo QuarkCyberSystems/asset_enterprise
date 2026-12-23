@@ -93,9 +93,11 @@ def _ava(asset, company, account, **extra):
 	return doc
 
 
-def _je_rows(je):
-	return frappe.get_all("Journal Entry Account", filters={"parent": je},
-		fields=["account", "debit", "credit", *DIMENSIONS])
+def _je_rows(doc_or_je):
+	"""The posting's rows: its journal's GL rows, or its own (R5-2: an AVA posts under itself)."""
+	from asset_enterprise.setup.test_fixtures import posting_rows
+
+	return posting_rows(doc_or_je, fields=("account", "debit", "credit", *DIMENSIONS))
 
 
 def _run():
@@ -169,7 +171,7 @@ def _run():
 			not has_schedule and not _supersede_noise(), str(_supersede_noise()) or "asset has a schedule")
 
 		# p4: the JE
-		rows = _je_rows(ava.journal_entry)
+		rows = _je_rows(ava.journal_entry or ava.name)
 		dr = [r for r in rows if flt(r.debit)]
 		cr = [r for r in rows if flt(r.credit)]
 		legs_ok = (len(dr) == 1 and len(cr) == 1 and dr[0].account == fixed_asset_account
@@ -202,11 +204,12 @@ def _run():
 		rev = frappe.db.get_value("Asset Value Adjustment", {"reversal_of_ava": ava.name, "docstatus": 1},
 			["name", "transaction_type", "journal_entry"], as_dict=True)
 		check("p6     reverse raised a Reversal AVA of type Project Settlement",
-			rev and rev.transaction_type == "Project Settlement" and rev.journal_entry, str(rev))
-		check("p6     the original JE stays posted",
-			frappe.db.get_value("Journal Entry", ava.journal_entry, "docstatus") == 1)
-		if rev and rev.journal_entry:
-			mrows = _je_rows(rev.journal_entry)
+			rev and rev.transaction_type == "Project Settlement" and bool(_je_rows(rev.journal_entry or rev.name)), str(rev))
+		from asset_enterprise.setup.test_fixtures import original_posted
+
+		check("p6     the original JE stays posted", original_posted(ava.journal_entry or ava.name))
+		if rev:
+			mrows = _je_rows(rev.journal_entry or rev.name)
 			orig = {r.account: {f: r.get(f) for f in DIMENSIONS} for r in rows}
 			mirror = {r.account: {f: r.get(f) for f in DIMENSIONS} for r in mrows}
 			mirror_ok = (sum(flt(r.credit) for r in mrows if r.account == fixed_asset_account) == 1_250

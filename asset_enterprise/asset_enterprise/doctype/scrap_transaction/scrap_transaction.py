@@ -38,7 +38,11 @@ class ScrapTransaction(Document):
 		):
 			frappe.throw(_("Partial Scrap requires a Scrap Value or a Percentage."))
 
-		self._set_posting_accounts()
+		# IFRS 16: a right-of-use asset is derecognised by its lease, to the lease's clearing account
+		from asset_enterprise.right_of_use import validate_scrap
+
+		if not validate_scrap(self):
+			self._set_posting_accounts()
 
 	def _set_posting_accounts(self):
 		"""Client, 20/08: the transaction SHOWS where it will post.
@@ -61,7 +65,7 @@ class ScrapTransaction(Document):
 		self.company = self.company or asset.company
 		self.disposal_account = get_disposal_account(
 			asset.company,
-			scrapping_type=self.scrapping_type,
+			scrapping_type=self._posting_type(),
 			asset_category=asset.asset_category,
 		)
 		self.allow_cost_center_override = frappe.db.get_value(
@@ -103,6 +107,13 @@ class ScrapTransaction(Document):
 		if not flt(self.scrap_value) and not flt(self.percentage):
 			self.scrap_value = flt(row.net_book_value_at_merge)
 
+	def _posting_type(self):
+		"""The scrapping type the disposal posts with. A scrap asked for with no
+		type (core's Scrap Asset button) keeps posting as it did before it went
+		through a Scrap Transaction, on the company's default disposal account;
+		the type on the record is then only a label."""
+		return None if self.flags.get("untyped_scrap") else self.scrapping_type
+
 	def on_submit(self):
 		if self.flags.get("auto_recorded"):
 			return  # posting already happened in the engine; this doc is the record
@@ -110,11 +121,12 @@ class ScrapTransaction(Document):
 		from asset_enterprise import disposal
 
 		frappe.flags.in_scrap_transaction = True
+		frappe.flags.ae_scrap_transaction = self.name  # R5-3: the disposal posts under this document
 		try:
 			if self.scrap_type == "Full Scrap":
 				je = disposal.scrap_asset(
 					self.asset, scrap_date=self.transaction_date,
-					scrapping_type=self.scrapping_type,
+					scrapping_type=self._posting_type(),
 					cost_center=self.get("cost_center"),
 				)
 			else:
@@ -123,14 +135,16 @@ class ScrapTransaction(Document):
 					self.asset,
 					scrap_value=flt(self.scrap_value) or None,
 					percentage=flt(self.percentage) or None,
-					scrapping_type=self.scrapping_type,
+					scrapping_type=self._posting_type(),
 					scrap_date=self.transaction_date,
 					composite_component=self.get("composite_component"),
 					cost_center=self.get("cost_center"),
 				)
 		finally:
 			frappe.flags.in_scrap_transaction = False
-		self.db_set("journal_entry", je, update_modified=False)
+			frappe.flags.ae_scrap_transaction = None
+		if je and je != self.name:  # a scrap posted as a journal (events off) keeps its link
+			self.db_set("journal_entry", je, update_modified=False)
 
 		if self.get("composite_component"):
 			self.add_comment(

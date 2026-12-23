@@ -10,6 +10,8 @@ depreciation reversal at merge · F7 SI disposal gate.
 import traceback
 
 import frappe
+
+from asset_enterprise.setup.test_fixtures import original_posted, posting_rows
 from frappe.utils import (
 	add_days,
 	add_months,
@@ -1418,17 +1420,33 @@ def _run():
 		w1.save()
 		w1.submit()
 		w_rows = frappe.db.sql("""
-			select ds.depreciation_amount from `tabDepreciation Schedule` ds
+			select ds.schedule_date, ds.depreciation_amount from `tabDepreciation Schedule` ds
 			join `tabAsset Depreciation Schedule` ads on ds.parent = ads.name
 			where ads.asset = %s and ads.status='Active' and ads.docstatus=1
-			order by ds.schedule_date limit 15""", w1.name)
-		amts = [flt(r[0]) for r in w_rows]
+			order by ds.schedule_date""", w1.name)
 		# WDV declines YEAR over year (equal monthly rows within a year);
 		# our flattened rebuild would instead show day-count variation
-		# month to month and no year step.
-		t14_ok = len(amts) >= 14 and amts[1] > amts[13] and amts[1] == amts[2]
-		print(f"t14    WDV curve preserved: yr1 {amts[1:3]} vs yr2 {amts[13:14]} "
-		      f"(want yearly decline, flat within year) {'OK' if t14_ok else 'FAIL'}")
+		# month to month and no year step. Core steps the WDV base at each
+		# FISCAL year end, and this asset starts depreciating today, so the
+		# rows are grouped by the fiscal year they fall in, not by index (a
+		# November start puts row 1 in December and row 2 in the next year).
+		# The first row (first-period proration) and the last (it lands the
+		# remaining value) are not part of the curve.
+		from erpnext.accounts.utils import get_fiscal_year
+
+		by_year = {}
+		for when, amount in w_rows[1:-1]:
+			by_year.setdefault(get_fiscal_year(when, company=company)[0], []).append(flt(amount))
+		years = list(by_year.values())[:2]
+		t14_ok = (
+			len(years) == 2
+			and all(len(set(y)) == 1 for y in years)
+			and years[0][0] > years[1][0]
+			and max(len(y) for y in years) >= 2
+		)
+		print(f"t14    WDV curve preserved: by fiscal year {[sorted(set(y)) for y in years]} "
+		      f"({[len(y) for y in years]} rows) (want yearly decline, flat within year) "
+		      f"{'OK' if t14_ok else 'FAIL'}")
 		ok = ok and t14_ok
 
 		# T15–T17 (client, 19/08 — ACC-JV-2026-00661): the transaction
@@ -1525,7 +1543,7 @@ def _run():
 		v_g2 = recalculate_asset_values(g2.name, save=False)
 		h_g2_after = getdate(active_schedule_horizon(g2.name))
 		t18_ok = (
-			bool(combo.get("journal_entry"))
+			bool(posting_rows("Asset Value Adjustment", combo.name))
 			and flt(v_g2["historical_asset_value"]) == 24_000
 			and h_g2_after == getdate(add_months(h_g2, 6))
 		)
@@ -1988,14 +2006,13 @@ def _run():
 
 		mirror = restore_partial_scrap(ps.name, offered[0]["name"])
 		restored = flt(recalculate_asset_values(ps.name, save=False)["historical_asset_value"])
-		still_posted = frappe.db.get_value(
-			"Journal Entry", offered[0]["journal_entry"], "docstatus") == 1
+		still_posted = original_posted(offered[0]["journal_entry"] or offered[0].get("voucher_no"))
 		scrap_doc = offered[0].get("scrap_transaction")
 		stamped = frappe.db.get_value(
 			"Scrap Transaction", scrap_doc, "reversal_journal_entry") if scrap_doc else None
 		t28b_ok = (
 			abs(restored - before) < 0.01 and bool(mirror) and still_posted
-			and (not scrap_doc or stamped == mirror)
+			and (not scrap_doc or stamped == mirror or (not stamped and mirror == scrap_doc))
 		)
 		print(f"t28b   reversed via {mirror}: HAV back to {restored:,.2f} (want {before:,.2f}); "
 		      f"original entry still posted={still_posted}; scrap record stamped={stamped} "
