@@ -91,6 +91,12 @@ def run(phases=None, raise_on_fail=True):
 	print(f"\n{'=' * 20} RIGHT OF USE {'=' * 20}")
 	results["right_of_use"] = _verdict(*_capture(verify_right_of_use.run))
 
+	# the book Enable Depreciation falls back to (cross-app S-3); it rolls back
+	from asset_enterprise.tests import verify_finance_book_fallback
+
+	print(f"\n{'=' * 20} FINANCE BOOK FALLBACK {'=' * 20}")
+	results["finance_book_fallback"] = _verdict(*_capture(verify_finance_book_fallback.run))
+
 	# the platform registration suite runs with every sweep (Build 0.1 §12)
 	from asset_enterprise.tests import smoke_platform_registration
 

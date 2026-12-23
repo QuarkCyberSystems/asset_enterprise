@@ -1460,6 +1460,36 @@ def charge_stranded_value(asset_name, posting_date, source_doc, transaction_type
 # --------------------------------------------------------------------------
 
 
+def default_finance_book(asset):
+	"""The book an asset depreciates in when none is named: the book on its
+	own row, else its category's (the company's default book when the
+	category lists it, else the first row, as the dialog prefills and core
+	fills a new asset), else the company's default book, else none.
+
+	A blank book stays blank: core's Fixed Asset Register reads it as the
+	default book. Never just any Finance Book on the site: another app's
+	book, such as the Controlling book of cost_allocation (never on an asset,
+	GA-0002-02 runbook step 2), would take the asset out of the register.
+	The asset's own row is read first, so no second row is left beside the
+	one it already has (ACC-ASS-2026-00066)."""
+	own = frappe.db.get_value(
+		"Asset Finance Book", {"parent": asset.name, "parenttype": "Asset"}, "finance_book"
+	)
+	if own:
+		return own
+	company_book = frappe.db.get_value("Company", asset.company, "default_finance_book")
+	if asset.asset_category:
+		books = frappe.get_all(
+			"Asset Finance Book",
+			filters={"parent": asset.asset_category, "parenttype": "Asset Category"},
+			pluck="finance_book",
+			order_by="idx",
+		)
+		if books:
+			return company_book if company_book in books else books[0]
+	return company_book
+
+
 @frappe.whitelist()
 def enable_depreciation(
 	asset_name,
@@ -1518,16 +1548,8 @@ def enable_depreciation(
 	if months <= 0:
 		frappe.throw(_("Total useful life must be positive."))
 
-	# Leaving the finance book blank creates a SECOND row alongside the
-	# site's default book, and core reads value_after_depreciation off
-	# whichever row it finds — a negative there flips the asset to "Fully
-	# Depreciated" on day one. Use the book the site actually posts in.
 	if not finance_book:
-		finance_book = (
-			frappe.db.get_value("Asset Finance Book", {"parent": asset_name}, "finance_book")
-			or frappe.db.get_value("Company", asset.company, "default_finance_book")
-			or frappe.db.get_value("Finance Book", {}, "name")
-		)
+		finance_book = default_finance_book(asset)
 
 	# §4.4: the depreciation BASIS is when the asset went into service,
 	# not when someone got round to switching depreciation on. Enabling
