@@ -1491,7 +1491,7 @@ def default_finance_book(asset):
 			order_by="idx",
 		)
 		if books:
-			return company_book if company_book in books else books[0]
+			return company_book if company_book and company_book in books else books[0]
 	return company_book
 
 

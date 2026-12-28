@@ -35,7 +35,7 @@ Savepoint-rolled-back.
 import traceback
 
 import frappe
-from frappe.utils import add_months, get_first_day, nowdate
+from frappe.utils import add_months, get_first_day, get_last_day, nowdate
 
 OTHER_APP_BOOK = "_AE Other App Book"
 BOOK_A = "_AE Book A"
@@ -56,6 +56,8 @@ def _book(name):
 
 def _category_books(category, books):
 	frappe.db.delete("Asset Finance Book", {"parent": category, "parenttype": "Asset Category"})
+	# core reads the category through the document cache (get_item_details)
+	frappe.clear_document_cache("Asset Category", category)
 	for idx, book in enumerate(books, 1):
 		frappe.get_doc(
 			{
@@ -136,6 +138,7 @@ def _run():
 
 	company = pick_company()
 	switch_before = frappe.db.get_single_value("Asset Settings", "enable_enterprise_assets", cache=False)
+	category = None
 	frappe.db.savepoint("fb_fallback")
 	try:
 		frappe.db.set_single_value("Asset Settings", "enable_enterprise_assets", 1)
@@ -279,11 +282,12 @@ def _run():
 		frappe.db.set_value("Company", company, "default_finance_book", BOOK_B, update_modified=False)
 		from asset_enterprise.depreciation import edit_depreciation
 
+		afu = frappe.db.get_value("Asset", a14.name, "available_for_use_date")
 		edit_depreciation(
 			a14.name,
 			total_number_of_depreciations=36,
 			frequency_of_depreciation=1,
-			depreciation_start_date=get_first_day(add_months(nowdate(), -1)),
+			depreciation_start_date=get_last_day(afu),
 		)
 		after = frappe.get_all(
 			"Asset Finance Book", filters={"parent": a14.name, "parenttype": "Asset"}, pluck="finance_book"
@@ -303,6 +307,10 @@ def _run():
 		)
 	finally:
 		frappe.db.rollback(save_point="fb_fallback")
+		# the rollback leaves the document cache as the cases left it
+		frappe.clear_document_cache("Company", company)
+		if category:
+			frappe.clear_document_cache("Asset Category", category)
 	left = [b for b in (OTHER_APP_BOOK, BOOK_A, BOOK_B) if frappe.db.exists("Finance Book", b)]
 	switch = frappe.db.get_single_value("Asset Settings", "enable_enterprise_assets", cache=False)
 	_check("clean", "rollback", not left and switch == switch_before, f"books left {left} switch {switch}")
