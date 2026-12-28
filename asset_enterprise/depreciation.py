@@ -1460,6 +1460,41 @@ def charge_stranded_value(asset_name, posting_date, source_doc, transaction_type
 # --------------------------------------------------------------------------
 
 
+def default_finance_book(asset):
+	"""The book an asset depreciates in when none is named: a book on its
+	own rows, else on its category's rows, else the company's default book,
+	else none. Among several rows the company's default book wins when one
+	of them carries it, else the first row. Core copies every category row
+	onto a new asset, so the asset's own rows are usually its category's;
+	the Enable Depreciation dialog prefills the same book
+	(api.enable_depreciation_defaults).
+
+	A blank book stays blank: core's Fixed Asset Register reads it as the
+	default book. Never just any Finance Book on the site: another app's
+	book, such as the Controlling book of cost_allocation (never on an asset,
+	GA-0002-02 runbook step 2), would take the asset out of the register.
+	The asset's own rows are read first, so no second row is left beside the
+	one it already has (ACC-ASS-2026-00066)."""
+	company_book = frappe.db.get_value("Company", asset.company, "default_finance_book")
+
+	def rows_of(parent, parenttype):
+		return frappe.get_all(
+			"Asset Finance Book",
+			filters={"parent": parent, "parenttype": parenttype},
+			pluck="finance_book",
+			order_by="idx asc",
+		)
+
+	own = [book for book in rows_of(asset.name, "Asset") if book]
+	if own:
+		return company_book if company_book in own else own[0]
+	if asset.asset_category:
+		books = rows_of(asset.asset_category, "Asset Category")
+		if books:
+			return company_book if company_book and company_book in books else books[0]
+	return company_book
+
+
 @frappe.whitelist()
 def enable_depreciation(
 	asset_name,
@@ -1472,8 +1507,12 @@ def enable_depreciation(
 	available_for_use_date=None,
 	prior_life_days=0,
 	depreciation_basis_date=None,
+	keep_finance_book=0,
 ):
 	"""GAP-011: amendment-free enablement on a submitted asset.
+
+	`keep_finance_book` takes `finance_book` as given, blank included, for
+	a caller that re-enables an asset in the book it already had.
 
 	Core clears finance_books when calculate_depreciation=0 and blocks
 	re-enabling without amendment. Here: flag on + Asset Finance Book row
@@ -1518,16 +1557,8 @@ def enable_depreciation(
 	if months <= 0:
 		frappe.throw(_("Total useful life must be positive."))
 
-	# Leaving the finance book blank creates a SECOND row alongside the
-	# site's default book, and core reads value_after_depreciation off
-	# whichever row it finds — a negative there flips the asset to "Fully
-	# Depreciated" on day one. Use the book the site actually posts in.
-	if not finance_book:
-		finance_book = (
-			frappe.db.get_value("Asset Finance Book", {"parent": asset_name}, "finance_book")
-			or frappe.db.get_value("Company", asset.company, "default_finance_book")
-			or frappe.db.get_value("Finance Book", {}, "name")
-		)
+	if not finance_book and not cint(keep_finance_book):
+		finance_book = default_finance_book(asset)
 
 	# §4.4: the depreciation BASIS is when the asset went into service,
 	# not when someone got round to switching depreciation on. Enabling
@@ -1819,6 +1850,7 @@ def edit_depreciation(
 		finance_book=before.finance_book,
 		depreciation_method=depreciation_method,
 		available_for_use_date=available_for_use_date or asset.available_for_use_date,
+		keep_finance_book=1,
 	)
 	frappe.get_doc("Asset", asset_name).add_comment(
 		"Comment",

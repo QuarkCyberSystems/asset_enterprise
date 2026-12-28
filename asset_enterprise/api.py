@@ -28,11 +28,22 @@ def enable_depreciation_defaults(asset_name):
 	asset = frappe.db.get_value(
 		"Asset",
 		asset_name,
-		["asset_category", "company", "net_purchase_amount", "available_for_use_date", "purchase_receipt"],
+		[
+			"name",
+			"asset_category",
+			"company",
+			"net_purchase_amount",
+			"available_for_use_date",
+			"purchase_receipt",
+		],
 		as_dict=True,
 	)
 	if not asset:
 		return {}
+	from asset_enterprise.depreciation import default_finance_book
+
+	# the book the server falls back to, so the dialog never proposes another
+	book = default_finance_book(asset)
 
 
 	# §4.4 basis prefill: the asset's own in-service date, else the
@@ -42,14 +53,14 @@ def enable_depreciation_defaults(asset_name):
 		and frappe.db.get_value("Purchase Receipt", asset.purchase_receipt, "posting_date")
 	)
 	if not asset.asset_category:
-		return {"available_for_use_date": afu}
+		return {"available_for_use_date": afu, "finance_book": book}
 
 	from asset_enterprise.control_category import applies
 	if applies(asset):
 		return {"control_category_one_day": True, "total_number_of_depreciations": 1,
 			"frequency_of_depreciation": 1, "expected_value_after_useful_life": 0,
 			"available_for_use_date": afu, "depreciation_start_date": afu,
-			"finance_book": frappe.db.get_value("Company", asset.company, "default_finance_book")}
+			"finance_book": book}
 
 	rows = frappe.get_all(
 		"Asset Finance Book",
@@ -65,9 +76,8 @@ def enable_depreciation_defaults(asset_name):
 		order_by="idx",
 	)
 	if not rows:
-		return {"available_for_use_date": afu}
-	default_fb = frappe.db.get_value("Company", asset.company, "default_finance_book")
-	row = next((r for r in rows if r.finance_book == default_fb), rows[0])
+		return {"available_for_use_date": afu, "finance_book": book}
+	row = next((r for r in rows if r.finance_book == book), rows[0])
 
 	# Category-level salvage is normally a percentage of the asset's own
 	# value; an absolute amount on the row wins when someone set one.
@@ -89,7 +99,7 @@ def enable_depreciation_defaults(asset_name):
 		"total_number_of_depreciations": row.total_number_of_depreciations,
 		"frequency_of_depreciation": row.frequency_of_depreciation or 1,
 		"expected_value_after_useful_life": salvage,
-		"finance_book": row.finance_book,
+		"finance_book": book,
 		"available_for_use_date": afu,
 		"depreciation_start_date": posting,
 	}
