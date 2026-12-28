@@ -1461,35 +1461,35 @@ def charge_stranded_value(asset_name, posting_date, source_doc, transaction_type
 
 
 def default_finance_book(asset):
-	"""The book an asset depreciates in when none is named: the book on its
-	own row, else its category's (the company's default book when the
-	category lists it, else the first row; core fills a new asset with every
-	category row, and the first is the one it reads), else the company's
-	default book, else none. The Enable Depreciation dialog prefills the same
-	book (api.enable_depreciation_defaults).
+	"""The book an asset depreciates in when none is named: a book on its
+	own rows, else on its category's rows, else the company's default book,
+	else none. Among several rows the company's default book wins when one
+	of them carries it, else the first row. Core copies every category row
+	onto a new asset, so the asset's own rows are usually its category's;
+	the Enable Depreciation dialog prefills the same book
+	(api.enable_depreciation_defaults).
 
 	A blank book stays blank: core's Fixed Asset Register reads it as the
 	default book. Never just any Finance Book on the site: another app's
 	book, such as the Controlling book of cost_allocation (never on an asset,
 	GA-0002-02 runbook step 2), would take the asset out of the register.
-	The asset's own row is read first, so no second row is left beside the
+	The asset's own rows are read first, so no second row is left beside the
 	one it already has (ACC-ASS-2026-00066)."""
-	own = frappe.db.get_value(
-		"Asset Finance Book",
-		{"parent": asset.name, "parenttype": "Asset"},
-		"finance_book",
-		order_by="idx",
-	)
-	if own:
-		return own
 	company_book = frappe.db.get_value("Company", asset.company, "default_finance_book")
-	if asset.asset_category:
-		books = frappe.get_all(
+
+	def rows_of(parent, parenttype):
+		return frappe.get_all(
 			"Asset Finance Book",
-			filters={"parent": asset.asset_category, "parenttype": "Asset Category"},
+			filters={"parent": parent, "parenttype": parenttype},
 			pluck="finance_book",
-			order_by="idx",
+			order_by="idx asc",
 		)
+
+	own = [book for book in rows_of(asset.name, "Asset") if book]
+	if own:
+		return company_book if company_book in own else own[0]
+	if asset.asset_category:
+		books = rows_of(asset.asset_category, "Asset Category")
 		if books:
 			return company_book if company_book and company_book in books else books[0]
 	return company_book
