@@ -77,19 +77,25 @@ def reverse_original_assets(doc, original):
 	from asset_enterprise.invoice_diff import reverse_receipt_assets
 
 	carried = {r.purchase_receipt_item: r for r in doc.get("items") or [] if r.get("purchase_receipt_item")}
-	original_qty = {r.name: flt(r.qty) for r in frappe.get_all(
-		"Purchase Receipt Item", filters={"parent": original, "parenttype": "Purchase Receipt"}, fields=["name", "qty"])}
+	original_rows = {r.name: r for r in frappe.get_all(
+		"Purchase Receipt Item", filters={"parent": original, "parenttype": "Purchase Receipt"},
+		fields=["name", "qty", "amount"])}
+	original_qty = {name: flt(r.qty) for name, r in original_rows.items()}
 	standing = frappe.get_all("Asset", filters={"purchase_receipt": original, "docstatus": 1},
 		fields=["name", "purchase_receipt_item"])
 	if not standing:
 		return
 	reversing = []
 	for row_name in sorted({a.purchase_receipt_item for a in standing if a.purchase_receipt_item in carried}):
-		row = carried[row_name]
-		if abs(flt(row.qty)) != original_qty.get(row_name):
+		row, theirs = carried[row_name], original_rows[row_name]
+		# whole in quantity and in amount: the assets go whole, so the ledger
+		# gives back the whole of what the row put on them (a return of the
+		# row at another rate passes the platform's test of a Cancellation)
+		if abs(flt(row.qty)) != flt(theirs.qty) or abs(flt(row.amount, 2)) != abs(flt(theirs.amount, 2)):
 			frappe.throw(
-				_("Row {0}: {1} created assets on {2}; its reversal must carry the whole row ({3}), not {4}.").format(
-					row.idx, row.item_code, original, original_qty.get(row_name), abs(flt(row.qty))),
+				_("Row {0}: {1} created assets on {2}; its reversal must carry the whole row ({3} for {4}), not {5} "
+					"for {6}.").format(row.idx, row.item_code, original, flt(theirs.qty), flt(theirs.amount, 2),
+					abs(flt(row.qty)), abs(flt(row.amount, 2))),
 				title=_("Asset Row Reversed Whole"),
 			)
 		reversing.extend(a.name for a in standing if a.purchase_receipt_item == row_name)

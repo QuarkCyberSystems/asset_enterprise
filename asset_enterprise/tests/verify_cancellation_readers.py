@@ -15,7 +15,9 @@ document. Forged documents below go through `frappe.client.insert` and
   cr2  a receipt with asset rows taken back: its Cancellation relies on the
        receipt-reversal socket and reverses the receipt's assets; a receipt
        that only carries the pair does not rely on it and is refused at save,
-       the assets standing
+       the assets standing; a return carrying the pair with the asset row at
+       another rate (a Cancellation by the platform's test) is refused, the
+       asset standing
   cr3  the merge path (`merge.refuse_standalone_reversal`): a journal whose
        request carries the pair against a capitalization's journal reverses
        nothing and is answered as the same journal without it; one that
@@ -143,6 +145,20 @@ def cr2():
 	said = _refusal(lambda: insert({**forged.as_dict(), "docstatus": 1}))
 	_check("cr2", "... and submitted through frappe.client.insert it is refused at save, the asset standing",
 		bool(said) and standing() == 1, f"{said} / standing {standing()}")
+
+	from erpnext.controllers.sales_and_purchase_return import make_return_doc
+	from qcs_platform.core.reversal import is_mirror
+
+	cheap = make_return_doc("Purchase Receipt", pr.name)
+	for row in cheap.items:
+		if frappe.db.get_value("Item", row.item_code, "is_fixed_asset"):
+			row.rate = flt(row.rate) * 0.5
+	body = {**cheap.as_dict(), "is_cancellation": 1, "cancellation_against": pr.name}
+	_check("cr2", "a return of the receipt carrying the pair, its asset row at half the rate, passes the platform's "
+		"test of a Cancellation", is_mirror(frappe.get_doc(body)))
+	said = _refusal(lambda: insert({**body, "docstatus": 1}))
+	_check("cr2", "... and submitted through frappe.client.insert it is refused: the asset goes only with the whole "
+		"of its row's amount, and stands", bool(said) and standing() == 1, f"{said} / standing {standing()}")
 
 	cancellation = frappe.get_doc("Purchase Receipt", make_cancellation("Purchase Receipt", pr.name))
 	_check("cr2", "the receipt's Cancellation (its return) relies on the socket",
