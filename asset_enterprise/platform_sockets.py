@@ -77,19 +77,37 @@ def reverse_original_assets(doc, original):
 	from asset_enterprise.invoice_diff import reverse_receipt_assets
 
 	carried = {r.purchase_receipt_item: r for r in doc.get("items") or [] if r.get("purchase_receipt_item")}
-	original_qty = {r.name: flt(r.qty) for r in frappe.get_all(
-		"Purchase Receipt Item", filters={"parent": original, "parenttype": "Purchase Receipt"}, fields=["name", "qty"])}
+	original_rows = {r.name: r for r in frappe.get_all(
+		"Purchase Receipt Item", filters={"parent": original, "parenttype": "Purchase Receipt"},
+		fields=["name", "qty", "amount"])}
+	original_qty = {name: flt(r.qty) for name, r in original_rows.items()}
 	standing = frappe.get_all("Asset", filters={"purchase_receipt": original, "docstatus": 1},
 		fields=["name", "purchase_receipt_item"])
 	if not standing:
 		return
 	reversing = []
 	for row_name in sorted({a.purchase_receipt_item for a in standing if a.purchase_receipt_item in carried}):
-		row = carried[row_name]
-		if abs(flt(row.qty)) != original_qty.get(row_name):
+		row, theirs = carried[row_name], original_rows.get(row_name)
+		if not theirs:
+			# the assets stand on a row the receipt does not have: nothing
+			# here says what of the receipt the row takes back
 			frappe.throw(
-				_("Row {0}: {1} created assets on {2}; its reversal must carry the whole row ({3}), not {4}.").format(
-					row.idx, row.item_code, original, original_qty.get(row_name), abs(flt(row.qty))),
+				_("Row {0}: {1} takes back receipt row {2}, which {3} does not have, though assets of {3} stand on "
+					"it; its reversal must carry {3}'s own rows whole.").format(row.idx, row.item_code, row_name,
+					original),
+				title=_("Asset Row Reversed Whole"),
+			)
+		# whole in quantity and in amount: the assets go whole, so the ledger
+		# gives back the whole of what the row put on them (a return of the
+		# row at another rate passes the platform's test of a Cancellation).
+		# The amount is in the document's currency: compared at its field's
+		# precision, not the company's
+		precision = row.precision("amount")
+		if abs(flt(row.qty)) != flt(theirs.qty) or abs(flt(row.amount, precision)) != abs(flt(theirs.amount, precision)):
+			frappe.throw(
+				_("Row {0}: {1} created assets on {2}; its reversal must carry the whole row ({3} for {4}), not {5} "
+					"for {6}.").format(row.idx, row.item_code, original, flt(theirs.qty),
+					flt(theirs.amount, precision), abs(flt(row.qty)), abs(flt(row.amount, precision))),
 				title=_("Asset Row Reversed Whole"),
 			)
 		reversing.extend(a.name for a in standing if a.purchase_receipt_item == row_name)
@@ -153,8 +171,16 @@ def purchase_with_asset_rows(doc, event=None):
 
 def receipt_cancellation_with_asset_rows(doc, event=None):
 	"""A receipt's Cancellation document with a fixed-asset row: its submit
-	reverses the original's assets through the receipt-reversal socket."""
-	return bool(doc.get("is_cancellation") and doc.get("cancellation_against")) and purchase_with_asset_rows(doc, event)
+	reverses the original's assets through the receipt-reversal socket.
+	Asked in the platform's validate, which runs after its save guard (a
+	before_validate row), and still by the platform's test (`is_mirror`),
+	which holds where that row is not served: a document that only carries
+	the pair is refused by the guard as no Cancellation, and where the
+	socket is broken core's own return check refuses while the assets
+	stand."""
+	from asset_enterprise.reversal import is_mirror
+
+	return purchase_with_asset_rows(doc, event) and is_mirror(doc)
 
 
 def depreciation_journal(doc, event=None):

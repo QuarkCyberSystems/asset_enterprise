@@ -1181,7 +1181,12 @@ def refuse_standalone_reversal(doc, method=None):
 	Maintenance mirrors the journal, so that path is admitted."""
 	if frappe.flags.in_patch or frappe.flags.in_install or frappe.flags.in_migrate or doc.docstatus == 2:
 		return
-	original = doc.get("reversal_of") or (doc.get("cancellation_against") if doc.get("is_cancellation") else None)
+	from asset_enterprise.reversal import is_mirror
+
+	# a Cancellation by the platform's test: validate runs after its save
+	# guard, and the test holds where that guard's row is not served; a
+	# journal that only carries the pair reverses nothing
+	original = doc.get("reversal_of") or (doc.cancellation_against if is_mirror(doc) else None)
 	blocked = standalone_reversal_refusal(original)
 	if blocked:
 		title, message = blocked

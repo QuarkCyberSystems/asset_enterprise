@@ -31,6 +31,7 @@ class EnterpriseAssetCapitalization(CounterDocumentReversal, AssetCapitalization
 
 	# ---------------------------------------------------------- validation
 	def validate(self):
+		self.refuse_unmade_counter()
 		ttype = self.get("transaction_type") or "Standard Capitalization"
 
 		# GAP-036 / N1: a grouping asset holds no value and consumes none —
@@ -309,6 +310,7 @@ class EnterpriseAssetCapitalization(CounterDocumentReversal, AssetCapitalization
 
 	# -------------------------------------------------------------- submit
 	def before_submit(self):
+		self.refuse_unmade_counter(submitting=True)
 		if (
 			self._enterprise()
 			and self.get("transaction_type") == "Reversal of Capitalized Maintenance"

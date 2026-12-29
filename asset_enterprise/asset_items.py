@@ -88,8 +88,14 @@ def validate_purchase_rows(doc, method=None):
 	"""Buying and selling documents' validate — the rows of a fixed-asset
 	item. A return or a Cancellation undoes a document as it was made, and
 	a row made from an earlier document's row carries its unit; neither is
-	refused."""
-	if doc.get("is_return") or doc.get("is_cancellation") or doc.get("cancellation_against"):
+	refused. Asked at validate, which runs after the platform's save guard
+	(its before_validate row); a Cancellation is still the platform's test
+	(`is_mirror`), which holds where that row is not served, as on a hook
+	cache older than the code: a document that only carries the pair, or
+	half of it, is held to the unit like any other."""
+	from asset_enterprise.reversal import is_mirror
+
+	if doc.get("is_return") or is_mirror(doc):
 		return
 	allowed = allowed_fa_uoms()
 	if not allowed:
