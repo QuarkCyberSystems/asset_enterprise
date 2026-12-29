@@ -26,8 +26,13 @@ document. Forged documents below go through `frappe.client.insert` and
        Repair: a document carrying the pair against a real submitted
        original, with or without the back-link, through insert, insert
        submitted and submit of a saved draft, is refused as no reversal
-       entry and posts nothing; the reversal entry Reverse makes passes the
-       platform's test and nets its original to nothing
+       entry and posts nothing; a document of the doctype whose request
+       sets its own "reversed by" link or Reversed On (inserted, inserted
+       submitted, or set on a saved draft) is refused, so a link planted on
+       a draft original can no longer make a forged draft its reversal
+       entry (the whole chain is run); the reversal entry Reverse makes
+       passes the platform's test and nets its original to nothing, and the
+       reversed original keeps its stamp when validated again
 
 Each case runs in its own savepoint and is rolled back.
 """
@@ -178,15 +183,66 @@ def cr2():
 # ------------------------------------------------------------------ cr3
 
 
-def _capitalization(company):
+def _value_adjustment(company):
+	"""An unsaved Asset Value Adjustment of +700.00 on a new asset."""
+	from asset_enterprise.setup.test_fixtures import make_test_asset
+
+	asset = make_test_asset(company, gross=30_000, submit=True)
+	ava = frappe.get_doc({"doctype": "Asset Value Adjustment", "company": company, "asset": asset.name,
+		"date": nowdate(), "transaction_type": "Upward Revaluation",
+		"new_asset_value": flt(frappe.db.get_value("Asset", asset.name, "value_after_depreciation") or 0) + 700,
+		"difference_account": frappe.db.get_value("Company", company, "default_expense_account")})
+	ava.flags.ignore_mandatory = ava.flags.ignore_permissions = True
+	return ava
+
+
+def _maintenance(company):
+	"""An unsaved Capitalized Maintenance merging a new asset into another."""
 	from asset_enterprise.setup.test_fixtures import make_test_asset, pick_plain_account
-	from asset_enterprise.setup.verify_tc import _cm_merge
 
 	target = make_test_asset(company, gross=40_000, submit=True)
 	source = make_test_asset(company, gross=10_000, submit=True)
 	frappe.db.set_value("Asset Category Account", {"parent": target.asset_category, "company_name": company},
 		"capitalization_clearing_account", pick_plain_account(company, "Liability"))
-	cap = _cm_merge(company, target.name, source.name)
+	cap = frappe.get_doc({"doctype": "Asset Capitalization", "company": company,
+		"transaction_type": "Capitalized Maintenance", "transaction_sub_type": "Standard Maintenance",
+		"target_asset": target.name, "posting_date": nowdate(), "set_posting_time": 1,
+		"asset_items": [{"asset": source.name}]})
+	cap.flags.ignore_permissions = True
+	return cap
+
+
+def _repair(company):
+	"""An unsaved capitalized Asset Repair on a new asset, consuming one
+	stock item."""
+	from asset_enterprise.setup.test_fixtures import make_test_asset
+	from asset_enterprise.setup.verify_tc import _stock_in, _stock_item, _warehouse
+
+	r_asset = make_test_asset(company, gross=20_000, submit=True)
+	item, warehouse = _stock_item("CR4-REPAIR-STOCK"), _warehouse(company)
+	_stock_in(company, item, warehouse, 5, 100)
+	rep = frappe.get_doc({"doctype": "Asset Repair", "asset": r_asset.name, "company": company,
+		"failure_date": nowdate(), "completion_date": nowdate(), "repair_status": "Completed",
+		"capitalize_repair_cost": 1, "cost_center": frappe.db.get_value("Company", company, "cost_center"),
+		"stock_items": [{"item_code": item, "warehouse": warehouse, "consumed_quantity": 1,
+			"valuation_rate": 100, "total_value": 100}]})
+	rep.flags.ignore_permissions = True
+	return rep
+
+
+# an unsaved document of the doctype, as its user would make one
+FRESH = {"Asset Value Adjustment": _value_adjustment, "Asset Capitalization": _maintenance,
+	"Asset Repair": _repair}
+
+
+def _submitted(doc):
+	doc.insert()
+	doc.submit()
+	return doc
+
+
+def _capitalization(company):
+	cap = _submitted(_maintenance(company))
 	journals = frappe.get_all("Journal Entry", filters={"user_remark": ("like", f"%{cap.name}%"), "docstatus": 1,
 		"is_reversal": 0}, pluck="name")
 	return cap, journals
@@ -255,30 +311,14 @@ def cr3():
 def _originals(company):
 	"""One submitted original per doctype: an AVA, a Capitalized Maintenance,
 	a capitalized repair."""
-	from asset_enterprise.setup.test_fixtures import make_test_asset
-	from asset_enterprise.setup.verify_tc import _stock_in, _stock_item, _warehouse
+	return tuple(_submitted(make(company)) for make in FRESH.values())
 
-	asset = make_test_asset(company, gross=30_000, submit=True)
-	ava = frappe.get_doc({"doctype": "Asset Value Adjustment", "company": company, "asset": asset.name,
-		"date": nowdate(), "transaction_type": "Upward Revaluation",
-		"new_asset_value": flt(frappe.db.get_value("Asset", asset.name, "value_after_depreciation") or 0) + 700,
-		"difference_account": frappe.db.get_value("Company", company, "default_expense_account")})
-	ava.flags.ignore_mandatory = True
-	ava.insert(ignore_permissions=True)
-	ava.submit()
-	cap, _journals = _capitalization(company)
-	r_asset = make_test_asset(company, gross=20_000, submit=True)
-	item, warehouse = _stock_item("CR4-REPAIR-STOCK"), _warehouse(company)
-	_stock_in(company, item, warehouse, 5, 100)
-	rep = frappe.get_doc({"doctype": "Asset Repair", "asset": r_asset.name, "company": company,
-		"failure_date": nowdate(), "completion_date": nowdate(), "repair_status": "Completed",
-		"capitalize_repair_cost": 1, "cost_center": frappe.db.get_value("Company", company, "cost_center"),
-		"stock_items": [{"item_code": item, "warehouse": warehouse, "consumed_quantity": 1,
-			"valuation_rate": 100, "total_value": 100}]})
-	rep.flags.ignore_permissions = True
-	rep.insert()
-	rep.submit()
-	return (ava, cap, rep)
+
+def _body(doc, **more):
+	"""What a REST client sends for `doc`: every key, no name."""
+	d = {**doc.as_dict(), **more}
+	d.pop("name", None)
+	return d
 
 
 def _pair_rows(dt, original, counter):
@@ -300,6 +340,61 @@ def _net(rows):
 	for r in rows:
 		out[r.account] = flt(out.get(r.account, 0) + flt(r.debit) - flt(r.credit), 2)
 	return {k: v for k, v in out.items() if v}
+
+
+# what a reversal entry's body takes from another document, never its identity
+_OWN = {"name", "owner", "creation", "modified", "modified_by", "docstatus", "idx", "doctype"}
+
+
+def _planted(dt, original, forged, posted):
+	"""A request sets the document's own "reversed by" link or Reversed On
+	(`reverse` writes them by db_set on a submitted original): refused for
+	every shape. The whole chain is run: a link planted on draft X, X
+	submitted, then a draft F given the back-link, the pair and a figure of
+	its own, saved and submitted through frappe.client, which F's submit
+	took for X's reversal entry while the original's stamp could be
+	planted; it now stops at the plant."""
+	from frappe.client import insert, save, set_value, submit
+
+	from asset_enterprise import reversal
+
+	company, link = original.company, reversal.REVERSAL_LINKS[dt]
+	back = original.reversal_of_field
+
+	def fresh(**planted):
+		return _body(FRESH[dt](company), **planted)
+
+	def chain(x_body):
+		f = insert(forged())["name"]  # a draft naming `original`: saved, refused only at its submit
+		x = frappe.get_doc(dt, insert({**x_body, link: f})["name"])  # the plant
+		x.submit()
+		mirror = {k: v for k, v in x.build_reversal(nowdate()).as_dict().items()
+			if v is not None and k not in _OWN and not k.startswith("__")}
+		d = {**frappe.get_doc(dt, f).as_dict(), **mirror,
+			"is_cancellation": 1, "cancellation_against": x.name, back: x.name}
+		if dt == "Asset Value Adjustment":
+			d["new_asset_value"] = flt(d.get("new_asset_value")) + 250  # a figure of its own
+		save(d)
+		submit(frappe.get_doc(dt, f).as_dict())
+
+	def on_saved_draft(x_body):
+		x = insert(x_body)["name"]
+		set_value(dt, x, link, original.name)
+
+	shapes = (
+		(f"its own {link} in the request, inserted", lambda: fresh(**{link: original.name}), insert),
+		("its own Reversed On in the request, inserted", lambda: fresh(reversed_on=nowdate()), insert),
+		(f"its own {link} in the request, submitted in one call",
+			lambda: {**fresh(**{link: original.name}), "docstatus": 1}, insert),
+		(f"its own {link} on its saved draft (frappe.client.set_value)", fresh, on_saved_draft),
+		(f"its own {link} naming a forged draft, then submitted, the draft given the back-link, the pair and a "
+			"figure of its own, saved and submitted (frappe.client)", fresh, chain),
+	)
+	for label, make, fn in shapes:
+		body = make()  # its assets and stock post here, outside the counted attempt
+		said = _refusal(lambda fn=fn, body=body: fn(body), posted)
+		_check("cr4", f"{dt} given {label} is refused: a document being saved or submitted is reversed by nobody",
+			bool(said) and "only Reverse writes" in said, said or "accepted")
 
 
 def cr4():
@@ -350,6 +445,7 @@ def cr4():
 		else:
 			_check("cr4", f"{dt}: a draft carrying the pair and the back-link cannot be saved either", bool(draft), draft)
 		frappe.db.rollback(save_point="cr4_draft")
+		_planted(dt, original, forged, posted)
 		_check("cr4", f"{dt}: no refused attempt posted a GL row, and the original still stands",
 			not any(posted) and reversal.is_standing(dt, original.name), f"GL rows {posted}")
 
@@ -361,6 +457,13 @@ def cr4():
 			counter)
 		rows = _pair_rows(dt, original.name, counter)
 		_check("cr4", f"{dt}: ... and the pair nets to nothing", bool(rows) and not _net(rows), (len(rows), _net(rows)))
+		stamped = frappe.get_doc(dt, original.name)
+		said = _refusal(stamped.refuse_unmade_counter)
+		_check("cr4", f"{dt}: the reversed original, validated again by server code, keeps its stamp",
+			said is None and stamped.get(reversal.REVERSAL_LINKS[dt]) == counter, said or "")
+		stamped.set(reversal.REVERSAL_LINKS[dt], original.name)
+		said = _refusal(stamped.refuse_unmade_counter)
+		_check("cr4", f"{dt}: ... and not another one", bool(said) and "only Reverse writes" in said, said or "accepted")
 
 
 CASES = (("cr1", cr1), ("cr2", cr2), ("cr3", cr3), ("cr4", cr4))

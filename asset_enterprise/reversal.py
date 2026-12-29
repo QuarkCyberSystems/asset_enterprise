@@ -37,7 +37,7 @@ api.reverse_document.
 
 import frappe
 from frappe import _
-from frappe.utils import getdate, nowdate
+from frappe.utils import cstr, getdate, nowdate
 
 # Is a document its original's Cancellation, not merely one carrying the
 # pair's two values (any request may carry them)? The platform answers, once,
@@ -89,13 +89,18 @@ class CounterDocumentReversal:
 		doctype (`is_mirror`); whether the document is the original's mirror
 		is the owner's to say, and any request may carry the pair and the
 		back-link. So:
+		- on save and on submit, the document itself is reversed by nobody
+		  (`_refuse_reversal_stamp`);
 		- on save, the back-link and both halves of the pair name the same
 		  original (on a doctype the platform gave the pair's fields);
 		- on submit, the original names this document as its reversal
-		  (`reversal_link_field`), which `reverse` stamps before it submits
-		  the counter-document and no request can set. Refused here, before
-		  anything posts: the GL and every reader of the posted pair come
-		  at on_submit."""
+		  (`reversal_link_field`), which `reverse` stamps by db_set on the
+		  submitted original before it submits the counter-document. No
+		  request can set it: the original carried it through no save of
+		  its own (the first rule), and a submitted document takes no change
+		  to it. Refused here, before anything posts: the GL and every
+		  reader of the posted pair come at on_submit."""
+		self._refuse_reversal_stamp()
 		original = self.get(self.reversal_of_field)
 		has_pair = self.meta.has_field("is_cancellation") and self.meta.has_field("cancellation_against")
 		flagged = has_pair and self.get("is_cancellation")
@@ -108,6 +113,37 @@ class CounterDocumentReversal:
 			self._refuse_unmade(label, named)
 		if submitting and frappe.db.get_value(self.doctype, original, self.reversal_link_field) != self.name:
 			self._refuse_unmade(label, named)
+
+	def _refuse_reversal_stamp(self):
+		"""A document being saved or submitted is reversed by nobody. Its
+		"reversed by" link and Reversed On are `reverse`'s to write, by
+		db_set on the submitted original, never through a save; read-only is
+		not enforced on the server, so a request may carry them. A draft
+		that kept a planted link through its submit would name a forged
+		draft as its reversal entry, and that draft's submit would then pass
+		the original's own stamp. Admitted only where the stored row is
+		submitted and already carries the same values: the stamp `reverse`
+		wrote, validated again by server code."""
+		carried = [
+			f for f in (self.reversal_link_field, "reversed_on") if f and self.meta.has_field(f) and self.get(f)
+		]
+		if not carried:
+			return
+		stored = None if self.is_new() else frappe.db.get_value(
+			self.doctype, self.name, ["docstatus", *carried], as_dict=True
+		)
+		if stored and stored.docstatus == 1 and all(
+			_stamp_value(f, stored.get(f)) == _stamp_value(f, self.get(f)) for f in carried
+		):
+			return
+		fields = ", ".join(_(self.meta.get_label(f)) for f in carried)
+		frappe.throw(
+			_(
+				"{0} carries {1}, which only Reverse writes: it marks a submitted document reversed as it posts "
+				"the reversal entry, and a document being saved or submitted is reversed by nobody. Leave {1} empty."
+			).format(self.name, fields),
+			title=_("Reversed Only by Reverse"),
+		)
 
 	def _refuse_unmade(self, label, original):
 		frappe.throw(
@@ -241,6 +277,11 @@ class CounterDocumentReversal:
 			).format(self.name),
 			True,
 		)
+
+
+def _stamp_value(fieldname, value):
+	"""A reversal stamp as stored: Reversed On a date, the link a name."""
+	return getdate(value) if fieldname == "reversed_on" else cstr(value)
 
 
 # The source's "reversed by" link per doctype — the one place the fact
