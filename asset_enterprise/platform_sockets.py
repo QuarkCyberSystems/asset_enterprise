@@ -153,8 +153,14 @@ def purchase_with_asset_rows(doc, event=None):
 
 def receipt_cancellation_with_asset_rows(doc, event=None):
 	"""A receipt's Cancellation document with a fixed-asset row: its submit
-	reverses the original's assets through the receipt-reversal socket."""
-	return bool(doc.get("is_cancellation") and doc.get("cancellation_against")) and purchase_with_asset_rows(doc, event)
+	reverses the original's assets through the receipt-reversal socket.
+	Asked in the platform's validate, which may run before its save guard,
+	so the platform's test (`is_mirror`): a document that only carries the
+	pair is refused there as no Cancellation, and where the socket is
+	broken core's own return check refuses while the assets stand."""
+	from asset_enterprise.reversal import is_mirror
+
+	return purchase_with_asset_rows(doc, event) and is_mirror(doc)
 
 
 def depreciation_journal(doc, event=None):

@@ -39,6 +39,18 @@ import frappe
 from frappe import _
 from frappe.utils import getdate, nowdate
 
+# Is a document its original's Cancellation, not merely one carrying the
+# pair's two values (any request may carry them)? The platform answers, once,
+# for every app; this module's counter-documents are such Cancellations.
+try:
+	from qcs_platform.core.reversal import is_mirror
+except ImportError:  # a platform before the shared test (its migrate is refused: REQUIRES cancellation_mirror)
+
+	def is_mirror(doc):
+		"""Without the platform's test no document is taken for a
+		Cancellation where one would leave a control aside."""
+		return False
+
 
 class CounterDocumentReversal:
 	reversal_link_field = None
