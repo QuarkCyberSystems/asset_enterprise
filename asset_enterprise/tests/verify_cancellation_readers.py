@@ -33,6 +33,12 @@ document. Forged documents below go through `frappe.client.insert` and
        entry (the whole chain is run); the reversal entry Reverse makes
        passes the platform's test and nets its original to nothing, and the
        reversed original keeps its stamp when validated again
+  cr5  the receipt-reversal socket's row rule (`platform_sockets.
+       reverse_original_assets`), asked directly with core's return of an
+       asset receipt: the whole row takes the asset; a row whose amount
+       differs from the original's at the field's precision (three places
+       here) is refused; assets standing on a row the receipt does not have
+       are refused by name, not by a crash
 
 Each case runs in its own savepoint and is rolled back.
 """
@@ -118,17 +124,24 @@ def cr1():
 # ------------------------------------------------------------------ cr2
 
 
-def _asset_receipt(company):
+def _asset_receipt(company, valued_row=True):
+	"""A submitted receipt with a fixed-asset row; with `valued_row`, beside a
+	periodic-valuation row (that app's Cancellation needs one)."""
 	from asset_enterprise.setup import verify_tc as tc
-	from periodic_valuation.tests.smoke_kernel import ITEM as MAP_ITEM, ensure_masters
 
-	wh = ensure_masters()
+	if valued_row:
+		from periodic_valuation.tests.smoke_kernel import ITEM as MAP_ITEM, ensure_masters
+
+		wh, supplier = ensure_masters(), "_SMK Supplier"
+	else:
+		wh, supplier = tc._warehouse(company), tc._supplier()
 	cat = tc._category(company, "TC IT Equipment", suspense=tc._plain(company, "Liability"))
 	item = tc._item(cat, "TC-IT-ITEM")
-	pr = frappe.get_doc({"doctype": "Purchase Receipt", "company": company, "supplier": "_SMK Supplier",
-		"posting_date": nowdate(), "set_posting_time": 1, "items": [
-			{"item_code": MAP_ITEM, "qty": 10, "rate": 5, "warehouse": wh},
-			{"item_code": item, "qty": 1, "rate": 5000, "warehouse": wh, "asset_location": tc._location()}]})
+	rows = [{"item_code": item, "qty": 1, "rate": 5000, "warehouse": wh, "asset_location": tc._location()}]
+	if valued_row:
+		rows.insert(0, {"item_code": MAP_ITEM, "qty": 10, "rate": 5, "warehouse": wh})
+	pr = frappe.get_doc({"doctype": "Purchase Receipt", "company": company, "supplier": supplier,
+		"posting_date": nowdate(), "set_posting_time": 1, "items": rows})
 	pr.set_missing_values()
 	pr.insert(ignore_permissions=True)
 	pr.submit()
@@ -466,7 +479,65 @@ def cr4():
 		_check("cr4", f"{dt}: ... and not another one", bool(said) and "only Reverse writes" in said, said or "accepted")
 
 
-CASES = (("cr1", cr1), ("cr2", cr2), ("cr3", cr3), ("cr4", cr4))
+# ------------------------------------------------------------------ cr5
+
+
+def cr5():
+	"""The socket asked directly, as the platform asks it when a receipt's
+	Cancellation is submitted."""
+	from erpnext.controllers.sales_and_purchase_return import make_return_doc
+	from frappe.custom.doctype.property_setter.property_setter import make_property_setter
+
+	from asset_enterprise.platform_sockets import reverse_original_assets
+
+	company = _company()
+	pr = _asset_receipt(company, valued_row=False)
+	standing = lambda: frappe.db.count("Asset", {"purchase_receipt": pr.name, "docstatus": 1})  # noqa: E731
+	_check("cr5", "the receipt made its asset", standing() == 1, standing())
+	asset_row = next(r for r in pr.items if frappe.db.get_value("Item", r.item_code, "is_fixed_asset"))
+
+	def returned():
+		ret = make_return_doc("Purchase Receipt", pr.name)
+		return ret, next(r for r in ret.items if r.purchase_receipt_item == asset_row.name)
+
+	after = []
+	said = _refusal(lambda: reverse_original_assets(returned()[0], pr.name), seen=(standing, after))
+	_check("cr5", "the whole row takes its asset", said is None and after == [0], f"{said} / standing {after}")
+
+	def three_places_off():
+		# a site whose receipt amounts carry three places
+		make_property_setter("Purchase Receipt Item", "amount", "precision", "3", "Select",
+			validate_fields_for_doctype=False)
+		frappe.clear_cache(doctype="Purchase Receipt Item")
+		ret, row = returned()
+		row.amount = -(flt(asset_row.amount) + 0.004)
+		reverse_original_assets(ret, pr.name)
+
+	after = []
+	frappe.db.savepoint("cr5_places")
+	try:
+		said = _refusal(three_places_off, seen=(standing, after))
+	finally:
+		# the property setter goes with the rollback; the meta it built must too
+		frappe.db.rollback(save_point="cr5_places")
+		frappe.clear_cache(doctype="Purchase Receipt Item")
+	_check("cr5", "a row 0.004 off the original's amount, where the field carries three places, is refused, the "
+		"asset standing", bool(said) and "whole row" in said and after == [1], f"{said} / standing {after}")
+
+	def on_a_row_it_lacks():
+		asset = frappe.db.get_value("Asset", {"purchase_receipt": pr.name, "docstatus": 1}, "name")
+		frappe.db.set_value("Asset", asset, "purchase_receipt_item", "CR5-NO-SUCH-ROW", update_modified=False)
+		ret, row = returned()
+		row.purchase_receipt_item = "CR5-NO-SUCH-ROW"
+		reverse_original_assets(ret, pr.name)
+
+	after = []
+	said = _refusal(on_a_row_it_lacks, seen=(standing, after))
+	_check("cr5", "assets standing on a row the receipt does not have are refused by name, the asset standing",
+		bool(said) and "does not have" in said and after == [1], f"{said} / standing {after}")
+
+
+CASES = (("cr1", cr1), ("cr2", cr2), ("cr3", cr3), ("cr4", cr4), ("cr5", cr5))
 
 
 def run(only=None):

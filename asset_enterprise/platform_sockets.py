@@ -87,15 +87,27 @@ def reverse_original_assets(doc, original):
 		return
 	reversing = []
 	for row_name in sorted({a.purchase_receipt_item for a in standing if a.purchase_receipt_item in carried}):
-		row, theirs = carried[row_name], original_rows[row_name]
+		row, theirs = carried[row_name], original_rows.get(row_name)
+		if not theirs:
+			# the assets stand on a row the receipt does not have: nothing
+			# here says what of the receipt the row takes back
+			frappe.throw(
+				_("Row {0}: {1} takes back receipt row {2}, which {3} does not have, though assets of {3} stand on "
+					"it; its reversal must carry {3}'s own rows whole.").format(row.idx, row.item_code, row_name,
+					original),
+				title=_("Asset Row Reversed Whole"),
+			)
 		# whole in quantity and in amount: the assets go whole, so the ledger
 		# gives back the whole of what the row put on them (a return of the
-		# row at another rate passes the platform's test of a Cancellation)
-		if abs(flt(row.qty)) != flt(theirs.qty) or abs(flt(row.amount, 2)) != abs(flt(theirs.amount, 2)):
+		# row at another rate passes the platform's test of a Cancellation).
+		# The amount is in the document's currency: compared at its field's
+		# precision, not the company's
+		precision = row.precision("amount")
+		if abs(flt(row.qty)) != flt(theirs.qty) or abs(flt(row.amount, precision)) != abs(flt(theirs.amount, precision)):
 			frappe.throw(
 				_("Row {0}: {1} created assets on {2}; its reversal must carry the whole row ({3} for {4}), not {5} "
-					"for {6}.").format(row.idx, row.item_code, original, flt(theirs.qty), flt(theirs.amount, 2),
-					abs(flt(row.qty)), abs(flt(row.amount, 2))),
+					"for {6}.").format(row.idx, row.item_code, original, flt(theirs.qty),
+					flt(theirs.amount, precision), abs(flt(row.qty)), abs(flt(row.amount, precision))),
 				title=_("Asset Row Reversed Whole"),
 			)
 		reversing.extend(a.name for a in standing if a.purchase_receipt_item == row_name)
