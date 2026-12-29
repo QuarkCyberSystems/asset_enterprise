@@ -79,6 +79,45 @@ class CounterDocumentReversal:
 	def is_counter_document(self):
 		return bool(self.get(self.reversal_of_field))
 
+	def refuse_unmade_counter(self, submitting=False):
+		"""validate and before_submit of the three doctypes: a document that
+		names an original - by this module's back-link or by the platform's
+		pair - is that original's reversal entry only when `reverse` made it.
+
+		The platform takes a document of these doctypes for its original's
+		Cancellation when the pair names a submitted original of the same
+		doctype (`is_mirror`); whether the document is the original's mirror
+		is the owner's to say, and any request may carry the pair and the
+		back-link. So:
+		- on save, the back-link and both halves of the pair name the same
+		  original (on a doctype the platform gave the pair's fields);
+		- on submit, the original names this document as its reversal
+		  (`reversal_link_field`), which `reverse` stamps before it submits
+		  the counter-document and no request can set. Refused here, before
+		  anything posts: the GL and every reader of the posted pair come
+		  at on_submit."""
+		original = self.get(self.reversal_of_field)
+		has_pair = self.meta.has_field("is_cancellation") and self.meta.has_field("cancellation_against")
+		flagged = has_pair and self.get("is_cancellation")
+		against = self.get("cancellation_against") if has_pair else None
+		if not (original or flagged or against):
+			return
+		label = _(self.reversal_label or self.doctype)
+		named = original or against
+		if has_pair and not (flagged and against and against == original):
+			self._refuse_unmade(label, named)
+		if submitting and frappe.db.get_value(self.doctype, original, self.reversal_link_field) != self.name:
+			self._refuse_unmade(label, named)
+
+	def _refuse_unmade(self, label, original):
+		frappe.throw(
+			_(
+				"This {0} says it reverses {1}, but it is not {1}'s reversal entry. A {0} is reversed only "
+				"with Reverse on {1}, which makes and posts its reversal entry."
+			).format(label, original),
+			title=_("Not a Reversal Entry"),
+		)
+
 	def reverse(self, posting_date=None, check_permission=True, date_gated=False):
 		"""Reverse this document on `posting_date` (default today) and
 		return the counter-document's name.

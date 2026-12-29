@@ -119,6 +119,7 @@ class EnterpriseAssetRepair(CounterDocumentReversal, AssetRepair):
 		return add_days(add_months(getdate(horizon), months), days)
 
 	def validate(self):
+		self.refuse_unmade_counter()
 		# GAP-036 / N1: capitalizing a repair posts value onto the asset
 		# (DR Fixed Asset / CR Clearing) — a grouping container holds none.
 		if (
@@ -182,6 +183,7 @@ class EnterpriseAssetRepair(CounterDocumentReversal, AssetRepair):
 
 	# ---------------------------------------------- consumed cost lines
 	def before_submit(self):
+		self.refuse_unmade_counter(submitting=True)
 		parent = getattr(super(), "before_submit", None)
 		if parent:
 			parent()

@@ -30,6 +30,7 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 	reversal_label = "Asset Value Adjustment"
 
 	def validate(self):
+		self.refuse_unmade_counter()
 		self._enforce_type_contract()
 		# GAP-036 / N1: a grouping asset holds no value — an AVA against
 		# it would post value (Revaluation) or loss (Impairment) onto a
@@ -285,6 +286,7 @@ class EnterpriseAVA(CounterDocumentReversal, AssetValueAdjustment):
 
 	# ------------------------------------------------------------- submit
 	def before_submit(self):
+		self.refuse_unmade_counter(submitting=True)
 		if not self._enterprise():
 			return
 		from asset_enterprise import allocation_handover
