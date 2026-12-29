@@ -112,8 +112,8 @@ class CounterDocumentReversal:
 	def _refuse_unmade(self, label, original):
 		frappe.throw(
 			_(
-				"This {0} says it reverses {1}, but it is not {1}'s reversal entry. A {0} is reversed only "
-				"with Reverse on {1}, which makes and posts its reversal entry."
+				"This {0} says it reverses {1}, but it is not {1}'s reversal entry: {1} is reversed only with "
+				"Reverse on it, which makes and posts its reversal entry."
 			).format(label, original),
 			title=_("Not a Reversal Entry"),
 		)
