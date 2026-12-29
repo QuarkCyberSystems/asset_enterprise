@@ -287,8 +287,12 @@ ACTION_PROMPT = "action_prompt"
 HANDOVER_SOURCE = "handover_source"
 # CAR-38 / D-111: a cost allocation run pushes Asset positions to this module's own handover
 HANDOVER_RECEIVER = "handover_receiver"
+# the platform's one test of a Cancellation (core.reversal.is_mirror): the
+# fixed-asset unit rule, the refusal of a journal reversing a capitalization's
+# and the receipt-reversal socket's use take a document for one only by it
+CANCELLATION_MIRROR = "cancellation_mirror"
 REQUIRES = (PURCHASE_GL, RECEIPT_ASSETS, RECEIPT_REVERSAL, DEPRECIATION_LINK, GL_VOUCHER_ROW, ACTION_PROMPT, HANDOVER_SOURCE,
-	HANDOVER_RECEIVER)
+	HANDOVER_RECEIVER, CANCELLATION_MIRROR)
 
 PLATFORM_TOO_OLD = (
 	"asset_enterprise is written against qcs_platform contract {0} (Build 0.2 step 4 or later: the purchase GL, "
