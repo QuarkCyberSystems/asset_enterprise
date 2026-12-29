@@ -384,8 +384,10 @@ def _run():
 			{"doctype": "Purchase Receipt", "company": company, "is_return": 1,
 			 "items": [{"idx": 1, "item_code": "AE-SMOKE-ITEM", "is_fixed_asset": 1, "uom": hour, "stock_uom": hour}]}
 		)
+		# a receipt's Cancellation is core's return of it, carrying the pair
 		legacy_cancel = frappe.get_doc(
-			{"doctype": "Purchase Receipt", "company": company, "is_cancellation": 1,
+			{"doctype": "Purchase Receipt", "company": company, "is_return": 1, "return_against": "LEGACY-PR",
+			 "is_cancellation": 1, "cancellation_against": "LEGACY-PR",
 			 "items": [{"idx": 1, "item_code": "AE-SMOKE-ITEM", "is_fixed_asset": 1, "uom": hour, "stock_uom": hour}]}
 		)
 		legacy_bill = frappe.get_doc(

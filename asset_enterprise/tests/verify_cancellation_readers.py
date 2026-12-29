@@ -1,0 +1,370 @@
+"""Which documents asset_enterprise takes for a Cancellation, and which of its
+own counter-documents it admits. Run:
+
+    bench --site <site> execute asset_enterprise.tests.verify_cancellation_readers.run
+
+Any request may carry the reversal pair (`is_cancellation`,
+`cancellation_against`) and this module's back-links (`reversal_of_*`):
+frappe keeps every key of a REST body or of `frappe.client.insert`'s
+document. Forged documents below go through `frappe.client.insert` and
+`frappe.client.submit`, as a REST client would.
+
+  cr1  the fixed-asset unit rule (`asset_items.validate_purchase_rows`): a
+       receipt that only carries the pair, or one half of it, is held to the
+       unit; one built as a Cancellation is (a return) is not
+  cr2  a receipt with asset rows taken back: its Cancellation relies on the
+       receipt-reversal socket and reverses the receipt's assets; a receipt
+       that only carries the pair does not rely on it and is refused at save,
+       the assets standing
+  cr3  the merge path (`merge.refuse_standalone_reversal`): a journal whose
+       request carries the pair against a capitalization's journal reverses
+       nothing and is answered as the same journal without it; one that
+       reverses that journal by `reversal_of` is still refused
+  cr4  Asset Value Adjustment, Capitalized Maintenance and capitalized Asset
+       Repair: a document carrying the pair against a real submitted
+       original, with or without the back-link, through insert, insert
+       submitted and submit of a saved draft, is refused as no reversal
+       entry and posts nothing; the reversal entry Reverse makes passes the
+       platform's test and nets its original to nothing
+
+Each case runs in its own savepoint and is rolled back.
+"""
+
+import traceback
+
+import frappe
+from frappe.utils import flt, nowdate
+
+RESULTS = []
+
+
+def _check(code, label, ok, detail=""):
+	RESULTS.append((code, bool(ok)))
+	print(f"{'PASS' if ok else 'FAIL'} {code} {label}" + (f" - {detail}" if detail else ""))
+
+
+def _refusal(fn, posted=None):
+	"""The refusal's text, or None when `fn` went through. A crash that is
+	not a refusal is raised: it is no answer. `posted` (a list) receives the
+	GL rows written before the refusal, counted before the rollback."""
+	frappe.db.savepoint("cr_try")
+	before = _gl_count()
+	try:
+		fn()
+	except frappe.ValidationError as exc:
+		if posted is not None:
+			posted.append(_gl_count() - before)
+		frappe.db.rollback(save_point="cr_try")
+		frappe.local.message_log = []
+		return frappe.utils.strip_html(str(exc)) or type(exc).__name__
+	frappe.db.rollback(save_point="cr_try")
+	return None
+
+
+def _company():
+	from asset_enterprise.setup.test_fixtures import pick_company
+
+	return pick_company()
+
+
+def _gl_count():
+	return frappe.db.count("GL Entry")
+
+
+# ------------------------------------------------------------------ cr1
+
+
+def cr1():
+	from asset_enterprise.asset_items import validate_purchase_rows
+	from asset_enterprise.setup.test_fixtures import make_test_asset
+
+	company = _company()
+	make_test_asset(company)  # the category and its fixed-asset item
+	frappe.db.set_value("UOM", "Nos", "allowed_for_fa", 1, update_modified=False)
+	hour = "Hour" if frappe.db.exists("UOM", "Hour") else frappe.get_doc(
+		{"doctype": "UOM", "uom_name": "Hour"}).insert(ignore_permissions=True).name
+
+	def receipt(**head):
+		return frappe.get_doc({"doctype": "Purchase Receipt", "company": company, **head,
+			"items": [{"idx": 1, "item_code": "AE-SMOKE-ITEM", "is_fixed_asset": 1, "uom": hour, "stock_uom": hour}]})
+
+	original = frappe.db.get_value("Purchase Receipt", {"docstatus": 1}, "name") or "MAT-PRE-NONE"
+	for label, head in (
+		("the pair", {"is_cancellation": 1, "cancellation_against": original}),
+		("only cancellation_against", {"cancellation_against": original}),
+		("only is_cancellation", {"is_cancellation": 1}),
+	):
+		said = _refusal(lambda head=head: validate_purchase_rows(receipt(**head)))
+		_check("cr1", f"a receipt in another unit carrying {label}, no return, is held to the unit",
+			bool(said) and "Allowed For FA" in said, said or "accepted")
+	shaped = receipt(is_return=1, return_against=original, is_cancellation=1, cancellation_against=original)
+	said = _refusal(lambda: validate_purchase_rows(shaped))
+	_check("cr1", "a receipt built as a Cancellation is (core's return, the pair naming its original) is not",
+		said is None, said or "")
+
+
+# ------------------------------------------------------------------ cr2
+
+
+def _asset_receipt(company):
+	from asset_enterprise.setup import verify_tc as tc
+	from periodic_valuation.tests.smoke_kernel import ITEM as MAP_ITEM, ensure_masters
+
+	wh = ensure_masters()
+	cat = tc._category(company, "TC IT Equipment", suspense=tc._plain(company, "Liability"))
+	item = tc._item(cat, "TC-IT-ITEM")
+	pr = frappe.get_doc({"doctype": "Purchase Receipt", "company": company, "supplier": "_SMK Supplier",
+		"posting_date": nowdate(), "set_posting_time": 1, "items": [
+			{"item_code": MAP_ITEM, "qty": 10, "rate": 5, "warehouse": wh},
+			{"item_code": item, "qty": 1, "rate": 5000, "warehouse": wh, "asset_location": tc._location()}]})
+	pr.set_missing_values()
+	pr.insert(ignore_permissions=True)
+	pr.submit()
+	return pr
+
+
+def cr2():
+	if "periodic_valuation" not in frappe.get_installed_apps():
+		return None  # the Cancellation document is periodic_valuation's
+	from frappe.client import insert
+	from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
+
+	from asset_enterprise.platform_sockets import receipt_cancellation_with_asset_rows
+
+	company = _company()
+	pr = _asset_receipt(company)
+	standing = lambda: frappe.db.count("Asset", {"purchase_receipt": pr.name, "docstatus": 1})  # noqa: E731
+	_check("cr2", "the receipt made its asset", standing() == 1, standing())
+
+	forged = frappe.copy_doc(pr)
+	forged.is_cancellation, forged.cancellation_against = 1, pr.name
+	_check("cr2", "a receipt copy carrying the pair, no return, does not rely on the receipt-reversal socket",
+		not receipt_cancellation_with_asset_rows(forged, "submit"))
+	said = _refusal(lambda: insert({**forged.as_dict(), "docstatus": 1}))
+	_check("cr2", "... and submitted through frappe.client.insert it is refused at save, the asset standing",
+		bool(said) and standing() == 1, f"{said} / standing {standing()}")
+
+	cancellation = frappe.get_doc("Purchase Receipt", make_cancellation("Purchase Receipt", pr.name))
+	_check("cr2", "the receipt's Cancellation (its return) relies on the socket",
+		receipt_cancellation_with_asset_rows(cancellation, "submit"))
+	cancellation.submit()
+	_check("cr2", "... and its submit reverses the receipt's asset", standing() == 0
+		and frappe.db.count("Asset", {"purchase_receipt": pr.name, "docstatus": 2}) == 1, standing())
+
+
+# ------------------------------------------------------------------ cr3
+
+
+def _capitalization(company):
+	from asset_enterprise.setup.test_fixtures import make_test_asset, pick_plain_account
+	from asset_enterprise.setup.verify_tc import _cm_merge
+
+	target = make_test_asset(company, gross=40_000, submit=True)
+	source = make_test_asset(company, gross=10_000, submit=True)
+	frappe.db.set_value("Asset Category Account", {"parent": target.asset_category, "company_name": company},
+		"capitalization_clearing_account", pick_plain_account(company, "Liability"))
+	cap = _cm_merge(company, target.name, source.name)
+	journals = frappe.get_all("Journal Entry", filters={"user_remark": ("like", f"%{cap.name}%"), "docstatus": 1,
+		"is_reversal": 0}, pluck="name")
+	return cap, journals
+
+
+def cr3():
+	from frappe.client import insert
+
+	from asset_enterprise.merge import refuse_standalone_reversal, standing_capitalization
+
+	company = _company()
+	cap, journals = _capitalization(company)
+	journal = next((j for j in journals if standing_capitalization(j)), None)
+	_check("cr3", "the capitalization posted a journal that stands for it", bool(journal), journals)
+	if not journal:
+		return
+	expense = frappe.db.get_value("Company", company, "default_expense_account")
+	liability = frappe.db.get_value("Account", {"company": company, "root_type": "Liability", "is_group": 0,
+		"account_type": ("in", ("", None))}, "name")
+	centre = frappe.db.get_value("Company", company, "cost_center")
+
+	def body(**head):
+		return {"doctype": "Journal Entry", "company": company, "posting_date": nowdate(), **head, "accounts": [
+			{"account": expense, "debit_in_account_currency": 25, "cost_center": centre},
+			{"account": liability, "credit_in_account_currency": 25, "cost_center": centre}]}
+
+	pair = {"is_cancellation": 1, "cancellation_against": journal}
+	plain = _refusal(lambda: refuse_standalone_reversal(frappe.get_doc(body())))
+	carried = _refusal(lambda: refuse_standalone_reversal(frappe.get_doc(body(**pair))))
+	_check("cr3", "a journal whose request carries the pair against the capitalization's journal reverses nothing: "
+		"answered as the same journal without it", carried == plain, f"with {carried} / without {plain}")
+	reversing = _refusal(lambda: refuse_standalone_reversal(frappe.get_doc(body(reversal_of=journal))))
+	_check("cr3", "a journal reversing it by reversal_of is still refused", bool(reversing)
+		and "Reverse" in reversing, reversing or "accepted")
+	# through frappe.client.insert, submitted: this module's validate leaves the
+	# journal with the pair alone; what the platform's own validate answers
+	# for it is the platform's (printed, not judged here)
+	import asset_enterprise.merge as merge
+
+	seen = []
+	own = merge.refuse_standalone_reversal
+
+	def spy(doc, method=None):
+		try:
+			own(doc, method)
+		except frappe.ValidationError:
+			seen.append(doc.get("cancellation_against"))
+			raise
+
+	merge.refuse_standalone_reversal = spy
+	try:
+		outcome = {}
+		for label, head in (("without", {}), ("with", pair)):
+			said = _refusal(lambda head=head: insert({**body(**head), "docstatus": 1}))
+			outcome[label] = "posted" if said is None else f"refused: {said[:120]}"
+	finally:
+		merge.refuse_standalone_reversal = own
+	print(f"      journal through frappe.client.insert: {outcome}")
+	_check("cr3", "through frappe.client.insert, submitted: this module refuses neither journal, with the pair or "
+		"without", not seen and bool(standing_capitalization(journal)), seen)
+
+
+# ------------------------------------------------------------------ cr4
+
+
+def _originals(company):
+	"""One submitted original per doctype: an AVA, a Capitalized Maintenance,
+	a capitalized repair."""
+	from asset_enterprise.setup.test_fixtures import make_test_asset
+	from asset_enterprise.setup.verify_tc import _stock_in, _stock_item, _warehouse
+
+	asset = make_test_asset(company, gross=30_000, submit=True)
+	ava = frappe.get_doc({"doctype": "Asset Value Adjustment", "company": company, "asset": asset.name,
+		"date": nowdate(), "transaction_type": "Upward Revaluation",
+		"new_asset_value": flt(frappe.db.get_value("Asset", asset.name, "value_after_depreciation") or 0) + 700,
+		"difference_account": frappe.db.get_value("Company", company, "default_expense_account")})
+	ava.flags.ignore_mandatory = True
+	ava.insert(ignore_permissions=True)
+	ava.submit()
+	cap, _journals = _capitalization(company)
+	r_asset = make_test_asset(company, gross=20_000, submit=True)
+	item, warehouse = _stock_item("CR4-REPAIR-STOCK"), _warehouse(company)
+	_stock_in(company, item, warehouse, 5, 100)
+	rep = frappe.get_doc({"doctype": "Asset Repair", "asset": r_asset.name, "company": company,
+		"failure_date": nowdate(), "completion_date": nowdate(), "repair_status": "Completed",
+		"capitalize_repair_cost": 1, "cost_center": frappe.db.get_value("Company", company, "cost_center"),
+		"stock_items": [{"item_code": item, "warehouse": warehouse, "consumed_quantity": 1,
+			"valuation_rate": 100, "total_value": 100}]})
+	rep.flags.ignore_permissions = True
+	rep.insert()
+	rep.submit()
+	return (ava, cap, rep)
+
+
+def _pair_rows(dt, original, counter):
+	"""Every GL row the original and its reversal entry posted: under their
+	own vouchers, the journals each raised (named in its remark, or its
+	`journal_entry`) and those journals' mirrors."""
+	from asset_enterprise.setup.test_fixtures import posting_voucher
+
+	names = {original, counter, posting_voucher(dt, original), posting_voucher(dt, counter)}
+	for name in (original, counter):
+		names |= set(frappe.get_all("Journal Entry", filters={"user_remark": ("like", f"%{name}%")}, pluck="name"))
+	names |= set(frappe.get_all("Journal Entry", filters={"reversal_of": ("in", sorted(names))}, pluck="name"))
+	return frappe.get_all("GL Entry", filters={"voucher_no": ("in", sorted(names)), "is_cancelled": 0},
+		fields=["account", "debit", "credit"])
+
+
+def _net(rows):
+	out = {}
+	for r in rows:
+		out[r.account] = flt(out.get(r.account, 0) + flt(r.debit) - flt(r.credit), 2)
+	return {k: v for k, v in out.items() if v}
+
+
+def cr4():
+	from frappe.client import insert, submit
+	from qcs_platform.core import reversal as pair
+
+	from asset_enterprise import reversal
+	from asset_enterprise.api import reverse_document
+
+	company = _company()
+	for original in _originals(company):
+		dt, back = original.doctype, original.reversal_of_field
+		_check("cr4", f"{dt}: carries the pair's fields and no return", frappe.get_meta(dt).has_field("cancellation_against")
+			and not frappe.get_meta(dt).has_field("is_return"))
+		made = original.build_reversal(nowdate())  # what Reverse would insert, before its stamp
+
+		def forged(back_link=True, **head):
+			d = {**made.as_dict(), "is_cancellation": 1, "cancellation_against": original.name, **head}
+			d.pop("name", None)
+			if not back_link:
+				d[back] = None
+			return d
+
+		posted = []
+		shapes = (
+			("the pair alone, inserted", lambda: insert(forged(back_link=False))),
+			("the pair and the back-link, submitted in one call", lambda: insert({**forged(), "docstatus": 1})),
+			("the back-link alone, submitted in one call",
+				lambda: insert({**forged(is_cancellation=0, cancellation_against=None), "docstatus": 1})),
+			("one half of the pair and the back-link, inserted", lambda: insert(forged(cancellation_against=None))),
+		)
+		for label, fn in shapes:
+			said = _refusal(fn, posted)
+			# one half of the pair is the platform's guard's to refuse first, where it runs
+			_check("cr4", f"{dt} carrying {label} is refused as no reversal entry, or no Cancellation",
+				bool(said) and ("reversal entry" in said or "Cancellation" in said), said or "accepted")
+		draft = None
+		frappe.db.savepoint("cr4_draft")
+		try:
+			draft = insert(forged())
+		except frappe.ValidationError as exc:
+			frappe.local.message_log = []
+			draft = str(exc)
+		if isinstance(draft, dict):
+			said = _refusal(lambda: submit(frappe.get_doc(dt, draft["name"]).as_dict()), posted)
+			_check("cr4", f"{dt}: a saved draft carrying the pair and the back-link is refused at submit "
+				"(frappe.client.submit)", bool(said) and "reversal entry" in said, said or "submitted")
+		else:
+			_check("cr4", f"{dt}: a draft carrying the pair and the back-link cannot be saved either", bool(draft), draft)
+		frappe.db.rollback(save_point="cr4_draft")
+		_check("cr4", f"{dt}: no refused attempt posted a GL row, and the original still stands",
+			not any(posted) and reversal.is_standing(dt, original.name), f"GL rows {posted}")
+
+		counter = reverse_document(dt, original.name)
+		c = frappe.get_doc(dt, counter)
+		_check("cr4", f"{dt}: the reversal entry Reverse made is its original's mirror by the platform's test, "
+			"the original still submitted", c.docstatus == 1 and pair.is_mirror(c) and pair.is_cancellation(c)
+			and c.cancellation_against == original.name and frappe.db.get_value(dt, original.name, "docstatus") == 1,
+			counter)
+		rows = _pair_rows(dt, original.name, counter)
+		_check("cr4", f"{dt}: ... and the pair nets to nothing", bool(rows) and not _net(rows), (len(rows), _net(rows)))
+
+
+CASES = (("cr1", cr1), ("cr2", cr2), ("cr3", cr3), ("cr4", cr4))
+
+
+def run(only=None):
+	del RESULTS[:]
+	wanted = {c.strip() for c in only.split(",")} if only else None
+	switch = frappe.db.get_single_value("Asset Settings", "enable_enterprise_assets", cache=False)
+	skipped = []
+	for code, fn in CASES:
+		if wanted and code not in wanted:
+			continue
+		frappe.db.savepoint("cr_case")
+		try:
+			frappe.db.set_single_value("Asset Settings", "enable_enterprise_assets", 1)
+			if fn() is None and not any(r[0] == code for r in RESULTS):
+				skipped.append(code)
+		except Exception as exc:
+			traceback.print_exc()
+			_check(code, "ran", False, f"{type(exc).__name__}: {str(exc)[:200]}")
+		finally:
+			frappe.db.rollback(save_point="cr_case")
+	frappe.db.set_single_value("Asset Settings", "enable_enterprise_assets", switch)
+	failed = [r for r in RESULTS if not r[1]]
+	print(f"\ncancellation readers: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed"
+		+ (f"; not run here: {', '.join(skipped)}" if skipped else ""))
+	if failed:
+		raise AssertionError(f"cancellation readers: {len(failed)} failing")
+	return not failed

@@ -97,6 +97,13 @@ def run(phases=None, raise_on_fail=True):
 	print(f"\n{'=' * 20} FINANCE BOOK FALLBACK {'=' * 20}")
 	results["finance_book_fallback"] = _verdict(*_capture(verify_finance_book_fallback.run))
 
+	# which documents this module takes for a Cancellation, and which of its
+	# own counter-documents it admits; it rolls back
+	from asset_enterprise.tests import verify_cancellation_readers
+
+	print(f"\n{'=' * 20} CANCELLATION READERS {'=' * 20}")
+	results["cancellation_readers"] = _verdict(*_capture(verify_cancellation_readers.run))
+
 	# the platform registration suite runs with every sweep (Build 0.1 §12)
 	from asset_enterprise.tests import smoke_platform_registration
 
