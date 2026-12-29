@@ -45,10 +45,11 @@ def _check(code, label, ok, detail=""):
 	print(f"{'PASS' if ok else 'FAIL'} {code} {label}" + (f" - {detail}" if detail else ""))
 
 
-def _refusal(fn, posted=None):
+def _refusal(fn, posted=None, seen=None):
 	"""The refusal's text, or None when `fn` went through. A crash that is
-	not a refusal is raised: it is no answer. `posted` (a list) receives the
-	GL rows written before the refusal, counted before the rollback."""
+	not a refusal is raised: it is no answer. Before the rollback, `posted`
+	(a list) receives the GL rows written before a refusal and `seen` (a
+	(callable, list) pair) what the callable reads, refused or not."""
 	frappe.db.savepoint("cr_try")
 	before = _gl_count()
 	try:
@@ -56,9 +57,13 @@ def _refusal(fn, posted=None):
 	except frappe.ValidationError as exc:
 		if posted is not None:
 			posted.append(_gl_count() - before)
+		if seen:
+			seen[1].append(seen[0]())
 		frappe.db.rollback(save_point="cr_try")
 		frappe.local.message_log = []
 		return frappe.utils.strip_html(str(exc)) or type(exc).__name__
+	if seen:
+		seen[1].append(seen[0]())
 	frappe.db.rollback(save_point="cr_try")
 	return None
 
@@ -142,9 +147,10 @@ def cr2():
 	forged.is_cancellation, forged.cancellation_against = 1, pr.name
 	_check("cr2", "a receipt copy carrying the pair, no return, does not rely on the receipt-reversal socket",
 		not receipt_cancellation_with_asset_rows(forged, "submit"))
-	said = _refusal(lambda: insert({**forged.as_dict(), "docstatus": 1}))
+	after = []
+	said = _refusal(lambda: insert({**forged.as_dict(), "docstatus": 1}), seen=(standing, after))
 	_check("cr2", "... and submitted through frappe.client.insert it is refused at save, the asset standing",
-		bool(said) and standing() == 1, f"{said} / standing {standing()}")
+		bool(said) and after == [1], f"{said} / standing {after}")
 
 	from erpnext.controllers.sales_and_purchase_return import make_return_doc
 	from qcs_platform.core.reversal import is_mirror
@@ -156,9 +162,10 @@ def cr2():
 	body = {**cheap.as_dict(), "is_cancellation": 1, "cancellation_against": pr.name}
 	_check("cr2", "a return of the receipt carrying the pair, its asset row at half the rate, passes the platform's "
 		"test of a Cancellation", is_mirror(frappe.get_doc(body)))
-	said = _refusal(lambda: insert({**body, "docstatus": 1}))
+	after = []
+	said = _refusal(lambda: insert({**body, "docstatus": 1}), seen=(standing, after))
 	_check("cr2", "... and submitted through frappe.client.insert it is refused: the asset goes only with the whole "
-		"of its row's amount, and stands", bool(said) and standing() == 1, f"{said} / standing {standing()}")
+		"of its row's amount, and stands", bool(said) and after == [1], f"{said} / standing {after}")
 
 	cancellation = frappe.get_doc("Purchase Receipt", make_cancellation("Purchase Receipt", pr.name))
 	_check("cr2", "the receipt's Cancellation (its return) relies on the socket",
