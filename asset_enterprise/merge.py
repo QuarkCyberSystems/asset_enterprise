@@ -1183,8 +1183,9 @@ def refuse_standalone_reversal(doc, method=None):
 		return
 	from asset_enterprise.reversal import is_mirror
 
-	# a Cancellation by the platform's test (validate, before its save guard);
-	# a journal that only carries the pair reverses nothing
+	# a Cancellation by the platform's test: validate runs after its save
+	# guard, and the test holds where that guard's row is not served; a
+	# journal that only carries the pair reverses nothing
 	original = doc.get("reversal_of") or (doc.cancellation_against if is_mirror(doc) else None)
 	blocked = standalone_reversal_refusal(original)
 	if blocked:
